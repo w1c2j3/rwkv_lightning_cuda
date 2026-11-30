@@ -89,6 +89,8 @@ public:
   // Returns one row's state and shifts in the single-sequence layouts above.
   void download(int row, std::vector<float> &state,
                 std::vector<bf16> &shifts) const;
+  // Device-to-device copy of one row's state and shifts for GPU prefix cache.
+  void copy_out(int row, float *state_dev, bf16 *shifts_dev) const;
   // Advances every row by tokens[row]. Callers feed any valid token to rows
   // they no longer read.
   void forward(const FrozenModelView &, const int *tokens);

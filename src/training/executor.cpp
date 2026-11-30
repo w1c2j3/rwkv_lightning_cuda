@@ -1459,6 +1459,23 @@ void BatchDecoder::download(int row, std::vector<float> &state,
             "download decoder shifts");
   w.sync();
 }
+void BatchDecoder::copy_out(int row, float *state_dev,
+                            bf16 *shifts_dev) const {
+  auto &w = *impl_;
+  if (row < 0 || row >= w.B || !state_dev || !shifts_dev)
+    throw std::invalid_argument("decoder row");
+  gpu_check(cudaMemcpy2DAsync(state_dev, w.lane * 4,
+                              w.carried.p + size_t(row) * w.lane,
+                              size_t(w.B) * w.lane * 4, w.lane * 4, w.L,
+                              cudaMemcpyDeviceToDevice, w.stream),
+            "copy decoder state");
+  gpu_check(cudaMemcpy2DAsync(
+                shifts_dev, size_t(w.C) * 2, w.shifts.p + size_t(row) * w.C,
+                size_t(w.B) * w.C * 2, size_t(w.C) * 2, size_t(w.L) * 2,
+                cudaMemcpyDeviceToDevice, w.stream),
+            "copy decoder shifts");
+  w.sync();
+}
 void BatchDecoder::forward(const FrozenModelView &m, const int *tokens) {
   auto &w = *impl_;
   w.host_input.resize(size_t(w.B) * w.C);

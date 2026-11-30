@@ -106,12 +106,13 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "bf16";
+  std::string gemm_mode = "bf16", cache_device = "cpu";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, cache = 16, versions = 2,
       rank = 16, max_tokens = 1024, cache_memory_mb = 4096, micro_bsz = 1;
   float alpha = 16;
-  bool rank_set = false, alpha_set = false, targets_set = false;
+  bool rank_set = false, alpha_set = false, targets_set = false,
+       continuous_batching = false;
 };
 Options parse(int argc, char **argv, bool miss, bool nora) {
   Options o;
@@ -135,7 +136,9 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --cache-capacity 16 --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --cache-memory-mb 4096 (global CPU snapshot pool MiB; 0 disables)\n"
+             "  --cache-memory-mb 4096 (global snapshot pool MiB; 0 disables)\n"
+             "  --cache-device cpu|gpu (prefix cache storage; default: cpu)\n"
+             "  --continuous-batching (slot-level decode scheduling for /v1/completions)\n"
              "  --cache-capacity is a GLOBAL entry limit shared by all versions\n"
              "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
@@ -163,6 +166,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     if (key == "--lr")
       throw std::invalid_argument(
           "--lr was removed; send learning_rate in every POST /v1/train request");
+    if (key == "--continuous-batching") {
+      o.continuous_batching = true;
+      continue;
+    }
     if (++i >= argc)
       throw std::invalid_argument("missing value for " + key);
     std::string v = argv[i];
@@ -223,6 +230,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.cache = integer();
     else if (key == "--cache-memory-mb")
       o.cache_memory_mb = integer();
+    else if (key == "--cache-device")
+      o.cache_device = v;
     else if (key == "--keep-versions")
       o.versions = integer();
     else if (key == "--rank") {
@@ -245,6 +254,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
       (o.gemm_mode != "bf16" && o.gemm_mode != "strict" &&
        o.gemm_mode != "auto") ||
+      (o.cache_device != "cpu" && o.cache_device != "gpu") ||
       o.max_tokens < 1 || o.max_tokens > 1048576)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/cache/cache-memory-mb/versions/rank/gemm-mode/max-tokens");
@@ -282,10 +292,21 @@ void upload(DeviceBuffer<T> &d, const std::vector<T> &h, cudaStream_t s) {
   gpu_check(cudaStreamSynchronize(s), "snapshot uploaded");
 }
 struct CachedState {
+  bool on_gpu = false;
   std::vector<float> state, logits;
   std::vector<bf16> shifts;
-  CachedState(size_t states, size_t shift_count, size_t vocab)
-      : state(states), logits(vocab), shifts(shift_count) {}
+  DeviceBuffer<float> d_state;
+  DeviceBuffer<bf16> d_shifts;
+  CachedState(size_t states, size_t shift_count, size_t vocab, bool gpu = false)
+      : on_gpu(gpu), logits(vocab) {
+    if (on_gpu) {
+      d_state.resize(states, "gpu prefix cache state");
+      d_shifts.resize(shift_count, "gpu prefix cache shifts");
+    } else {
+      state.resize(states);
+      shifts.resize(shift_count);
+    }
+  }
 };
 struct Policy {
   std::string version, directory;
@@ -308,10 +329,19 @@ struct StopRules {
   std::vector<std::string> strings;
 };
 // One prompt of a completions request, decoded in its own BatchDecoder row.
+struct SamplingParams {
+  float temperature = 1.0f;
+  float top_p = 1.0f;
+  int top_k = 0;
+  float presence_penalty = 0.0f;
+  float repetition_penalty = 0.0f;
+  float penalty_decay = 0.996f;
+};
 struct Rollout {
   std::vector<int> prompt, generated;
   std::vector<int64_t> prefix;
   std::vector<float> logprobs;
+  std::unordered_map<int, float> penalties; // sparse RWKV presence/repetition state
   std::string stop_tail; // same bounded byte suffix as the inference engine
   std::mt19937_64 rng;
   size_t cached = 0;
@@ -322,22 +352,96 @@ struct Rollout {
   int next = 0;
   float next_logprob = 0;
 };
-std::pair<int, float> sample(const float *logits, int vocab, float temperature,
+std::pair<int, float> sample(const float *logits, int vocab,
+                             const SamplingParams &sp,
+                             std::unordered_map<int, float> &penalties,
                              std::mt19937_64 &rng) {
-  // Ordinary softmax on the CPU: no sampler kernel, filters or penalties.
+  // Exact unmodified base-policy log_softmax(logits / temperature) for KL / train alignment.
   const float maximum = *std::max_element(logits, logits + vocab);
-  std::vector<float> weights(vocab);
-  double sum = 0;
+  double raw_sum = 0;
   for (int i = 0; i < vocab; ++i) {
     if (!std::isfinite(logits[i]))
       throw std::runtime_error("nonfinite rollout logits");
-    weights[i] = std::exp((logits[i] - maximum) / temperature);
-    sum += weights[i];
+    raw_sum += std::exp((double(logits[i]) - maximum) / sp.temperature);
   }
-  std::discrete_distribution<int> distribution(weights.begin(), weights.end());
-  int id = distribution(rng);
+  const double raw_log_z = std::log(raw_sum);
+  const bool use_pen =
+      (sp.presence_penalty > 0.0f || sp.repetition_penalty > 0.0f);
+  const bool use_filter =
+      sp.top_p < 1.0f || (sp.top_k > 0 && sp.top_k < vocab);
+
+  int id = 0;
+  if (!use_pen && !use_filter) {
+    std::vector<float> weights(vocab);
+    for (int i = 0; i < vocab; ++i)
+      weights[i] = std::exp((logits[i] - maximum) / sp.temperature);
+    std::discrete_distribution<int> distribution(weights.begin(), weights.end());
+    id = distribution(rng);
+  } else {
+    // Apply sparse RWKV penalties (never penalize token 0 / <EOD>).
+    std::vector<float> adj(logits, logits + vocab);
+    if (use_pen && !penalties.empty()) {
+      for (const auto &kv : penalties) {
+        if (kv.first > 0 && kv.first < vocab)
+          adj[kv.first] -= kv.second;
+      }
+    }
+    const float adj_max = *std::max_element(adj.begin(), adj.end());
+    const int k_keep =
+        (sp.top_k > 0 && sp.top_k < vocab) ? sp.top_k : vocab;
+    std::vector<int> idx(vocab);
+    for (int i = 0; i < vocab; ++i)
+      idx[i] = i;
+    if (k_keep < vocab) {
+      std::nth_element(idx.begin(), idx.begin() + k_keep, idx.end(),
+                       [&](int a, int b) { return adj[a] > adj[b]; });
+      idx.resize(k_keep);
+    }
+    std::sort(idx.begin(), idx.end(),
+              [&](int a, int b) { return adj[a] > adj[b]; });
+    std::vector<double> probs;
+    probs.reserve(idx.size());
+    double sum_k = 0;
+    for (int tok : idx) {
+      double w = std::exp((double(adj[tok]) - adj_max) / sp.temperature);
+      probs.push_back(w);
+      sum_k += w;
+    }
+    if (sp.top_p < 1.0f && sum_k > 0.0) {
+      double cum = 0.0;
+      size_t keep = 0;
+      for (; keep < probs.size(); ++keep) {
+        cum += probs[keep] / sum_k;
+        if (cum >= sp.top_p) {
+          ++keep;
+          break;
+        }
+      }
+      if (keep < 1)
+        keep = 1;
+      idx.resize(keep);
+      probs.resize(keep);
+    }
+    std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
+    id = idx[dist(rng)];
+  }
+  if (use_pen) {
+    if (sp.penalty_decay < 1.0f) {
+      for (auto it = penalties.begin(); it != penalties.end();) {
+        it->second *= sp.penalty_decay;
+        if (it->second < 1e-5f)
+          it = penalties.erase(it);
+        else
+          ++it;
+      }
+    }
+    if (id > 0) {
+      auto &p = penalties[id];
+      p += (p == 0.0f ? sp.presence_penalty : sp.repetition_penalty);
+    }
+  }
   float logprob =
-      float((double(logits[id]) - maximum) / temperature - std::log(sum));
+      float((double(logits[id]) - maximum) / sp.temperature - raw_log_z);
   return {id, logprob};
 }
 // Runs f(0..n-1) on up to hardware_concurrency threads; rethrows the first
@@ -388,6 +492,7 @@ class Runtime {
   // when a request has a different number of prompts.
   FrozenModelView actor_view_;
   std::unique_ptr<BatchDecoder> decoder_;
+  mutable std::mutex tok_mu_;
   rwkv7_server::TrieTokenizer tokenizer_;
   std::unique_ptr<rwkv7_server::PrefixCachePool<CachedState>> cache_;
   std::deque<std::shared_ptr<Policy>> policies_;
@@ -445,18 +550,33 @@ class Runtime {
     if (!p.cache_enabled)
       return;
     cache_->put(p.version, prefix, [&](CachedState &c) {
-      if (row < 0) {
-        gpu_check(cudaMemcpyAsync(c.state.data(), actor_exec_->state().p,
-                                  c.state.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost, stream_.value),
-                  "cache state");
-        gpu_check(cudaMemcpyAsync(c.shifts.data(), actor_exec_->shifts().p,
-                                  c.shifts.size() * sizeof(bf16),
-                                  cudaMemcpyDeviceToHost, stream_.value),
-                  "cache shifts");
-        sync();
-      } else
-        decoder_->download(row, c.state, c.shifts);
+      if (c.on_gpu) {
+        if (row < 0) {
+          gpu_check(cudaMemcpyAsync(c.d_state.p, actor_exec_->state().p,
+                                    c.d_state.n * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_.value),
+                    "cache gpu state");
+          gpu_check(cudaMemcpyAsync(c.d_shifts.p, actor_exec_->shifts().p,
+                                    c.d_shifts.n * sizeof(bf16),
+                                    cudaMemcpyDeviceToDevice, stream_.value),
+                    "cache gpu shifts");
+          sync();
+        } else
+          decoder_->copy_out(row, c.d_state.p, c.d_shifts.p);
+      } else {
+        if (row < 0) {
+          gpu_check(cudaMemcpyAsync(c.state.data(), actor_exec_->state().p,
+                                    c.state.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_.value),
+                    "cache state");
+          gpu_check(cudaMemcpyAsync(c.shifts.data(), actor_exec_->shifts().p,
+                                    c.shifts.size() * sizeof(bf16),
+                                    cudaMemcpyDeviceToHost, stream_.value),
+                    "cache shifts");
+          sync();
+        } else
+          decoder_->download(row, c.state, c.shifts);
+      }
       std::copy_n(logits, c.logits.size(), c.logits.data());
     });
   }
@@ -509,7 +629,12 @@ class Runtime {
       }
     // Reuse inference semantics exactly: match only the generated suffix at
     // a token boundary, preserving raw UTF-8 bytes and request order.
-    auto matched = matcher.append(row.stop_tail, tokenizer_.decode(id));
+    std::string piece;
+    {
+      std::lock_guard<std::mutex> lock(tok_mu_);
+      piece = tokenizer_.decode(id);
+    }
+    auto matched = matcher.append(row.stop_tail, piece);
     if (!matched.empty()) {
       row.matched = std::move(matched);
       row.stop_tail.clear();
@@ -615,10 +740,11 @@ public:
     const size_t vocab = learner_.vocab;
     const size_t entry_bytes = (states + vocab) * sizeof(float) +
                                shifts * sizeof(bf16);
+    const bool gpu_cache = (o_.cache_device == "gpu");
     cache_ = std::make_unique<rwkv7_server::PrefixCachePool<CachedState>>(
         size_t(o_.cache), size_t(o_.cache_memory_mb) * 1024 * 1024,
-        entry_bytes, [states, shifts, vocab] {
-          return std::make_shared<CachedState>(states, shifts, vocab);
+        entry_bytes, [states, shifts, vocab, gpu_cache] {
+          return std::make_shared<CachedState>(states, shifts, vocab, gpu_cache);
         });
     if (!o_.resume.empty()) {
       const auto dir = std::filesystem::path(o_.resume);
@@ -783,6 +909,7 @@ public:
         Json::UInt64(cache_->size(reference_->version) * cache_->entry_bytes());
     auto &cache = r["cache"];
     cache["scope"] = "global";
+    cache["device"] = o_.cache_device;
     cache["eviction_policy"] = "lru";
     cache["capacity"] = o_.cache;
     cache["effective_capacity"] = Json::UInt64(cache_->capacity());
@@ -810,6 +937,7 @@ public:
 #endif
     r["max_batch"] = o_.batch;
     r["micro_bsz"] = o_.micro_bsz;
+    r["continuous_batching"] = o_.continuous_batching;
     r["default_max_tokens"] = o_.max_tokens;
     r["default_stop"] = Json::Value(Json::arrayValue);
     for (const auto &stop : o_.stop)
@@ -829,15 +957,25 @@ public:
   }
   Json::Value tokenize(const Json::Value &r) {
     require(r["text"].isString(), "text must be a string");
+    std::vector<int> ids;
+    {
+      std::lock_guard<std::mutex> lock(tok_mu_);
+      ids = tokenizer_.encode(r["text"].asString());
+    }
     Json::Value out;
     out["tokens"] = Json::Value(Json::arrayValue);
-    for (int t : tokenizer_.encode(r["text"].asString()))
+    for (int t : ids)
       out["tokens"].append(t);
     return out;
   }
   Json::Value detokenize(const Json::Value &r) {
+    auto ids = tokens(r["tokens"], o_.ctx);
+    std::string text;
+    {
+      std::lock_guard<std::mutex> lock(tok_mu_);
+      text = tokenizer_.decode(ids);
+    }
     Json::Value out;
-    auto text = tokenizer_.decode(tokens(r["tokens"], o_.ctx));
     out["text"] = rwkv7_server::take_complete_utf8(text, true);
     return out;
   }
@@ -851,6 +989,13 @@ public:
         number(r, "max_tokens", o_.max_tokens, 0, 1048576);
     int max_new = 0, active = 0;
     float temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
+    SamplingParams sp;
+    sp.temperature = temperature;
+    sp.top_p = real(r, "top_p", 1.0f, 0.01f, 1.0f);
+    sp.top_k = number(r, "top_k", 0, 0, 1048576);
+    sp.presence_penalty = real(r, "presence_penalty", 0.0f, 0.0f, 10.0f);
+    sp.repetition_penalty = real(r, "repetition_penalty", 0.0f, 0.0f, 10.0f);
+    sp.penalty_decay = real(r, "penalty_decay", 0.996f, 0.5f, 1.0f);
     bool use_cache = flag(r, "use_cache", true) && p->cache_enabled &&
                      cache_->capacity() > 0;
     const StopRules rules = stop_rules(r);
@@ -892,8 +1037,16 @@ public:
                            : rwkv7_server::PrefixCache<CachedState>::Match{};
       std::vector<float> last;
       if (hit.value) {
-        upload(actor_exec_->state(), hit.value->state, stream_.value);
-        upload(actor_exec_->shifts(), hit.value->shifts, stream_.value);
+        if (hit.value->on_gpu) {
+          copy(actor_exec_->state().p, hit.value->d_state.p,
+               hit.value->d_state.n * sizeof(float));
+          copy(actor_exec_->shifts().p, hit.value->d_shifts.p,
+               hit.value->d_shifts.n * sizeof(bf16));
+          sync();
+        } else {
+          upload(actor_exec_->state(), hit.value->state, stream_.value);
+          upload(actor_exec_->shifts(), hit.value->shifts, stream_.value);
+        }
         last = hit.value->logits;
       } else
         actor_exec_->reset(p->initial.p);
@@ -923,7 +1076,7 @@ public:
         auto &row = rows[i];
         if (row.active)
           std::tie(row.next, row.next_logprob) =
-              sample(logits.data() + i * V, V, temperature, row.rng);
+              sample(logits.data() + i * V, V, sp, row.penalties, row.rng);
       });
       for (int i = 0; i < B; ++i) {
         auto &row = rows[i];
@@ -979,7 +1132,11 @@ public:
             row.limit < requested_max_new ? "context_length" : "max_tokens";
       if (!row.matched.isNull())
         item["matched_stop"] = row.matched;
-      auto text = tokenizer_.decode(row.generated);
+      std::string text;
+      {
+        std::lock_guard<std::mutex> lock(tok_mu_);
+        text = tokenizer_.decode(row.generated);
+      }
       item["text"] = rwkv7_server::take_complete_utf8(text, true);
       out["completions"].append(item);
       cached += row.cached;
@@ -993,6 +1150,312 @@ public:
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
   }
+  // ---------------- Continuous Batching Engine (Worker thread only) ----------------
+  struct CbBatch {
+    std::shared_ptr<Policy> policy;
+    float temperature = 1.0f;
+    SamplingParams sp;
+    StopRules rules;
+    rwkv7_server::TextStopMatcher matcher;
+    int requested_max_new = 0;
+    bool use_cache = true;
+    uint64_t seed = 0;
+    Clock::time_point started;
+    std::vector<Json::Value> items;
+    std::vector<size_t> cached_vec, prefill_vec, gen_vec;
+    size_t remaining = 0;
+    std::function<void(int, const Json::Value &)> respond;
+    explicit CbBatch(const std::vector<std::string> &stops) : matcher(stops) {}
+  };
+  struct CbPendingPrompt {
+    std::shared_ptr<CbBatch> batch;
+    size_t orig_idx = 0;
+    std::vector<int> prompt;
+    int limit = 0;
+  };
+  struct CbSlot {
+    bool busy = false;
+    std::shared_ptr<CbBatch> batch;
+    size_t orig_idx = 0;
+    Rollout row;
+    std::vector<float> cur_logits;
+  };
+  std::deque<CbPendingPrompt> cb_pending_;
+  std::vector<CbSlot> cb_slots_;
+  std::shared_ptr<Policy> cb_policy_;
+  int cb_active_ = 0;
+
+  void cb_finish_batch_if_ready(const std::shared_ptr<CbBatch> &b) {
+    if (--b->remaining != 0)
+      return;
+    Json::Value out;
+    out["policy_version"] = b->policy->version;
+    out["step"] = Json::UInt64(b->policy->step);
+    out["temperature"] = b->temperature;
+    out["max_tokens"] = b->requested_max_new;
+    out["completions"] = Json::Value(Json::arrayValue);
+    size_t cached = 0, prefilled = 0, generated = 0;
+    for (size_t i = 0; i < b->items.size(); ++i) {
+      out["completions"].append(std::move(b->items[i]));
+      cached += b->cached_vec[i];
+      prefilled += b->prefill_vec[i];
+      generated += b->gen_vec[i];
+    }
+    out["cached_prompt_tokens"] = Json::UInt64(cached);
+    out["prefill_tokens"] = Json::UInt64(prefilled);
+    out["generated_tokens"] = Json::UInt64(generated);
+    out["seconds"] =
+        std::chrono::duration<double>(Clock::now() - b->started).count();
+    b->respond(200, out);
+  }
+
+  Json::Value cb_build_item(const Rollout &row, int requested_max_new) const {
+    Json::Value item;
+    item["tokens"] = Json::Value(Json::arrayValue);
+    item["logprobs"] = Json::Value(Json::arrayValue);
+    for (size_t k = 0; k < row.generated.size(); ++k) {
+      item["tokens"].append(row.generated[k]);
+      item["logprobs"].append(row.logprobs[k]);
+    }
+    item["cached_prompt_tokens"] = Json::UInt64(row.cached);
+    item["prefill_tokens"] = Json::UInt64(row.prompt.size() - row.cached);
+    item["finish_reason"] = row.finish;
+    item["max_tokens"] = row.limit;
+    const bool truncated = requested_max_new > 0 && row.finish == "length";
+    item["truncated"] = truncated;
+    if (truncated)
+      item["truncation_reason"] =
+          row.limit < requested_max_new ? "context_length" : "max_tokens";
+    if (!row.matched.isNull())
+      item["matched_stop"] = row.matched;
+    std::string text;
+    {
+      std::lock_guard<std::mutex> lock(tok_mu_);
+      text = tokenizer_.decode(row.generated);
+    }
+    item["text"] = rwkv7_server::take_complete_utf8(text, true);
+    return item;
+  }
+
+  int cb_active_slots() const { return cb_active_; }
+  bool cb_has_pending() const { return !cb_pending_.empty(); }
+
+  void cb_enqueue_request(const Json::Value &r,
+                          std::function<void(int, const Json::Value &)> respond) {
+    try {
+      auto p = policy(r);
+      const auto &prompts = r["prompts"];
+      require(prompts.isArray() && !prompts.empty() &&
+                  prompts.size() <= unsigned(o_.batch),
+              "invalid prompts batch");
+      const int requested_max_new =
+          number(r, "max_tokens", o_.max_tokens, 0, 1048576);
+      float temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
+      SamplingParams sp;
+      sp.temperature = temperature;
+      sp.top_p = real(r, "top_p", 1.0f, 0.01f, 1.0f);
+      sp.top_k = number(r, "top_k", 0, 0, 1048576);
+      sp.presence_penalty = real(r, "presence_penalty", 0.0f, 0.0f, 10.0f);
+      sp.repetition_penalty = real(r, "repetition_penalty", 0.0f, 0.0f, 10.0f);
+      sp.penalty_decay = real(r, "penalty_decay", 0.996f, 0.5f, 1.0f);
+      bool use_cache = flag(r, "use_cache", true) && p->cache_enabled &&
+                       cache_->capacity() > 0;
+      StopRules rules = stop_rules(r);
+      require(!r.isMember("seed") || r["seed"].isUInt64(),
+              "seed must be a nonnegative integer");
+      const uint64_t seed =
+          r.isMember("seed")
+              ? r["seed"].asUInt64()
+              : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+      auto batch = std::make_shared<CbBatch>(rules.strings);
+      batch->policy = std::move(p);
+      batch->temperature = temperature;
+      batch->sp = sp;
+      batch->rules = std::move(rules);
+      batch->requested_max_new = requested_max_new;
+      batch->use_cache = use_cache;
+      batch->seed = seed;
+      batch->started = Clock::now();
+      const size_t n = prompts.size();
+      batch->items.resize(n);
+      batch->cached_vec.assign(n, 0);
+      batch->prefill_vec.assign(n, 0);
+      batch->gen_vec.assign(n, 0);
+      batch->remaining = n;
+      batch->respond = std::move(respond);
+
+      std::vector<CbPendingPrompt> items;
+      items.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        CbPendingPrompt pp;
+        pp.batch = batch;
+        pp.orig_idx = i;
+        pp.prompt = tokens(prompts[Json::ArrayIndex(i)], o_.ctx);
+        pp.limit = std::min(requested_max_new, o_.ctx - int(pp.prompt.size()));
+        items.push_back(std::move(pp));
+      }
+      for (auto &pp : items)
+        cb_pending_.push_back(std::move(pp));
+    } catch (const HttpError &e) {
+      Json::Value err;
+      err["error"] = e.what();
+      respond(e.status, err);
+    } catch (const std::exception &e) {
+      Json::Value err;
+      err["error"] = e.what();
+      respond(500, err);
+    }
+  }
+
+  void cb_admit_pending() {
+    if (cb_slots_.empty())
+      cb_slots_.resize(size_t(o_.batch));
+    while (!cb_pending_.empty() && cb_active_ < o_.batch) {
+      auto &front = cb_pending_.front();
+      if (cb_active_ > 0 && cb_policy_ &&
+          front.batch->policy->version != cb_policy_->version)
+        break;
+      CbPendingPrompt pp = std::move(front);
+      cb_pending_.pop_front();
+      if (cb_active_ == 0)
+        cb_policy_ = pp.batch->policy;
+
+      int slot_idx = -1;
+      for (int s = 0; s < o_.batch; ++s) {
+        if (!cb_slots_[size_t(s)].busy) {
+          slot_idx = s;
+          break;
+        }
+      }
+      if (slot_idx < 0)
+        break;
+
+      auto &b = *pp.batch;
+      auto &p = b.policy;
+      Rollout row;
+      row.prompt = std::move(pp.prompt);
+      row.limit = pp.limit;
+      row.active = row.limit > 0;
+      std::seed_seq seq{uint32_t(b.seed), uint32_t(b.seed >> 32),
+                        uint32_t(pp.orig_idx)};
+      row.rng.seed(seq);
+      row.prefix.assign(row.prompt.begin(), row.prompt.end());
+
+      auto hit = b.use_cache ? cache_->find(p->version, row.prefix)
+                             : rwkv7_server::PrefixCache<CachedState>::Match{};
+      std::vector<float> last;
+      if (hit.value) {
+        if (hit.value->on_gpu) {
+          copy(actor_exec_->state().p, hit.value->d_state.p,
+               hit.value->d_state.n * sizeof(float));
+          copy(actor_exec_->shifts().p, hit.value->d_shifts.p,
+               hit.value->d_shifts.n * sizeof(bf16));
+          sync();
+        } else {
+          upload(actor_exec_->state(), hit.value->state, stream_.value);
+          upload(actor_exec_->shifts(), hit.value->shifts, stream_.value);
+        }
+        last = hit.value->logits;
+      } else
+        actor_exec_->reset(p->initial.p);
+      hit.value.reset();
+
+      for (size_t off = hit.length; off < row.prompt.size(); off += o_.chunk)
+        actor_exec_->prefill(
+            p->view, row.prompt.data() + off,
+            int(std::min(size_t(o_.chunk), row.prompt.size() - off)),
+            off + o_.chunk >= row.prompt.size() ? LogitsMode::Last
+                                                : LogitsMode::None);
+      if (hit.length < row.prompt.size()) {
+        last = actor_exec_->last_logits();
+        if (b.use_cache)
+          cache_put(*p, row.prefix, last.data());
+      }
+      row.cached = hit.length;
+
+      if (row.limit <= 0) {
+        b.items[pp.orig_idx] = cb_build_item(row, b.requested_max_new);
+        b.cached_vec[pp.orig_idx] = row.cached;
+        b.prefill_vec[pp.orig_idx] = row.prompt.size() - row.cached;
+        b.gen_vec[pp.orig_idx] = 0;
+        cb_finish_batch_if_ready(pp.batch);
+        continue;
+      }
+
+      if (!decoder_ || decoder_->rows() != o_.batch) {
+        decoder_.reset();
+        decoder_ =
+            std::make_unique<BatchDecoder>(actor_view_, o_.batch, stream_.value);
+      }
+      decoder_->load(slot_idx, actor_exec_->state().p, actor_exec_->shifts().p);
+      sync();
+
+      auto &slot = cb_slots_[size_t(slot_idx)];
+      slot.busy = true;
+      slot.batch = pp.batch;
+      slot.orig_idx = pp.orig_idx;
+      slot.row = std::move(row);
+      slot.cur_logits = std::move(last);
+      ++cb_active_;
+    }
+  }
+
+  void cb_step() {
+    if (cb_active_ <= 0)
+      return;
+    const int V = learner_.vocab;
+    const int B = o_.batch;
+    std::vector<int> active_indices;
+    active_indices.reserve(size_t(cb_active_));
+    for (int s = 0; s < B; ++s) {
+      if (cb_slots_[size_t(s)].busy)
+        active_indices.push_back(s);
+    }
+    parallel_for(active_indices.size(), [&](size_t k) {
+      auto &slot = cb_slots_[size_t(active_indices[k])];
+      std::tie(slot.row.next, slot.row.next_logprob) = sample(
+          slot.cur_logits.data(), V, slot.batch->sp, slot.row.penalties,
+          slot.row.rng);
+    });
+    std::vector<int> feed(size_t(B), 0);
+    for (int s : active_indices) {
+      auto &slot = cb_slots_[size_t(s)];
+      slot.row.generated.push_back(slot.row.next);
+      slot.row.logprobs.push_back(slot.row.next_logprob);
+      slot.row.prefix.push_back(slot.row.next);
+      feed[size_t(s)] = slot.row.next;
+    }
+    decoder_->forward(cb_policy_->view, feed.data());
+    std::vector<float> logits = decoder_->logits();
+    for (int s : active_indices) {
+      auto &slot = cb_slots_[size_t(s)];
+      const float *row_logits = logits.data() + size_t(s) * V;
+      const bool stop = stopped(slot.batch->rules, slot.batch->matcher, slot.row);
+      if (stop)
+        slot.row.finish = "stop";
+      if (stop || int(slot.row.generated.size()) == slot.row.limit) {
+        slot.row.active = false;
+        if (slot.batch->use_cache)
+          cache_put(*cb_policy_, slot.row.prefix, row_logits, s);
+        auto b = std::move(slot.batch);
+        const size_t oi = slot.orig_idx;
+        b->items[oi] = cb_build_item(slot.row, b->requested_max_new);
+        b->cached_vec[oi] = slot.row.cached;
+        b->prefill_vec[oi] = slot.row.prompt.size() - slot.row.cached;
+        b->gen_vec[oi] = slot.row.generated.size();
+        slot.busy = false;
+        slot.row = Rollout{};
+        slot.cur_logits.clear();
+        --cb_active_;
+        cb_finish_batch_if_ready(b);
+      } else {
+        slot.cur_logits.assign(row_logits, row_logits + V);
+      }
+    }
+    if (cb_active_ == 0)
+      cb_policy_.reset();
+  }
+
   // Teacher-forced log probabilities under one policy, e.g. the reference
   // policy for a client-side KL penalty.
   Json::Value logprobs(const Json::Value &r) {
@@ -1326,29 +1789,70 @@ class Worker {
   std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<std::function<void()>> queue_;
+  std::deque<std::pair<Json::Value, std::function<void(int, const Json::Value &)>>> comp_queue_;
   bool stop_ = false;
   std::thread thread_;
 
 public:
-  explicit Worker(const std::string &gemm_mode) {
+  Worker(const std::string &gemm_mode, Runtime *rt, bool continuous_batching) {
     int dev = 0;
     gpu_check(cudaGetDevice(&dev), "Worker query device");
     const bool consistent = gemm_mode != "auto";
     const bool tensor_cores = gemm_mode == "bf16";
-    thread_ = std::thread([this, consistent, tensor_cores, dev] {
+    thread_ = std::thread([this, consistent, tensor_cores, dev, rt,
+                           continuous_batching] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
       set_consistent_forward(consistent, tensor_cores);
       for (;;) {
-        std::function<void()> job;
+        if (!continuous_batching) {
+          std::function<void()> job;
+          {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            if (stop_ && queue_.empty())
+              return;
+            job = std::move(queue_.front());
+            queue_.pop_front();
+          }
+          job();
+          continue;
+        }
+        std::function<void()> ctrl_job;
+        std::deque<std::pair<Json::Value, std::function<void(int, const Json::Value &)>>> new_comps;
+        bool has_ctrl = false;
         {
           std::unique_lock<std::mutex> lock(mutex_);
-          cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-          if (stop_ && queue_.empty())
+          if (rt->cb_active_slots() == 0 && !rt->cb_has_pending()) {
+            cv_.wait(lock, [&] {
+              return stop_ || !queue_.empty() || !comp_queue_.empty();
+            });
+          }
+          if (stop_ && queue_.empty() && comp_queue_.empty() &&
+              rt->cb_active_slots() == 0 && !rt->cb_has_pending())
             return;
-          job = std::move(queue_.front());
-          queue_.pop_front();
+          if (!queue_.empty() && rt->cb_active_slots() == 0 &&
+              !rt->cb_has_pending()) {
+            ctrl_job = std::move(queue_.front());
+            queue_.pop_front();
+          } else {
+            has_ctrl = !queue_.empty();
+            if (!has_ctrl && !comp_queue_.empty())
+              new_comps.swap(comp_queue_);
+          }
         }
-        job();
+        if (ctrl_job) {
+          ctrl_job();
+          continue;
+        }
+        while (!new_comps.empty()) {
+          auto item = std::move(new_comps.front());
+          new_comps.pop_front();
+          rt->cb_enqueue_request(item.first, std::move(item.second));
+        }
+        if (!has_ctrl)
+          rt->cb_admit_pending();
+        if (rt->cb_active_slots() > 0)
+          rt->cb_step();
       }
     });
   }
@@ -1362,9 +1866,19 @@ public:
   }
   bool enqueue(std::function<void()> job) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stop_ || queue_.size() >= 32)
+    if (stop_ || queue_.size() >= 256)
       return false;
     queue_.push_back(std::move(job));
+    cv_.notify_one();
+    return true;
+  }
+  bool enqueue_completion(
+      Json::Value req,
+      std::function<void(int, const Json::Value &)> respond) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_ || comp_queue_.size() >= 256)
+      return false;
+    comp_queue_.emplace_back(std::move(req), std::move(respond));
     cv_.notify_one();
     return true;
   }
@@ -1469,7 +1983,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
 #else
     Runtime runtime(o, miss, nora);
 #endif
-    Worker worker(o.gemm_mode);
+    Worker worker(o.gemm_mode, &runtime, o.continuous_batching);
 
     int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
@@ -1610,13 +2124,38 @@ int run(int argc, char **argv, bool miss, bool nora) {
         return;
       }
 
+      if (method == "POST" && (path == "/v1/tokenize" || path == "/v1/detokenize")) {
+        try {
+          send_json(cfd,
+                    path == "/v1/tokenize" ? runtime.tokenize(value)
+                                           : runtime.detokenize(value),
+                    200);
+        } catch (const HttpError &e) {
+          Json::Value err;
+          err["error"] = e.what();
+          send_json(cfd, err, e.status);
+        } catch (const std::exception &e) {
+          Json::Value err;
+          err["error"] = e.what();
+          send_json(cfd, err, 500);
+        }
+        return;
+      }
+      if (o.continuous_batching && method == "POST" && path == "/v1/completions") {
+        if (!worker.enqueue_completion(
+                std::move(value),
+                [cfd](int status, const Json::Value &body) {
+                  send_json(cfd, body, status);
+                })) {
+          Json::Value err;
+          err["error"] = "GPU completion queue is full";
+          send_json(cfd, err, 503);
+        }
+        return;
+      }
       std::function<Json::Value(const Json::Value &)> action;
       if (method == "GET" && path == "/health")
         action = [&](const Json::Value &) { return runtime.health(); };
-      else if (method == "POST" && path == "/v1/tokenize")
-        action = [&](const Json::Value &r) { return runtime.tokenize(r); };
-      else if (method == "POST" && path == "/v1/detokenize")
-        action = [&](const Json::Value &r) { return runtime.detokenize(r); };
       else if (method == "POST" && path == "/v1/completions")
         action = [&](const Json::Value &r) { return runtime.completions(r); };
       else if (method == "POST" && path == "/v1/logprobs")
@@ -1665,7 +2204,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
     return 0;
 #else
     Runtime runtime(o, miss, nora);
-    Worker worker(o.gemm_mode);
+    Worker worker(o.gemm_mode, &runtime, false);
     auto route = [&](const std::string &path, drogon::HttpMethod method,
                      auto action) {
       drogon::app().registerHandler(
