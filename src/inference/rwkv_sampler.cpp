@@ -162,8 +162,8 @@ std::vector<int> sample_rows_indexed(
       logits.vocab_size > 0 ? logits.values.n / static_cast<std::size_t>(logits.vocab_size) : 0;
   if (!indexed && (logits.rows != penalties.batch_size || batch != logits.rows))
     throw std::invalid_argument("row sampler shape mismatch");
-  std::vector<rwkv_sampling::RowSamplingOptions> rows;
-  rows.reserve(options.size());
+  const std::size_t opt_bytes = options.size() * sizeof(rwkv_sampling::RowSamplingOptions);
+  penalties.scratch_row_options_bytes.resize(opt_bytes);
   bool scoring = false;
   for (size_t i = 0; i < options.size(); ++i) {
     const int slot = indexed ? slot_indices[i] : static_cast<int>(i);
@@ -177,21 +177,24 @@ std::vector<int> sample_rows_indexed(
     if (p == 0) { k = 1; p = 1; }
     const int step = o.force_reasoning_token_offset + steps[i];
     const int skip_penalties = (o.alpha_presence == 0.0 && o.alpha_frequency == 0.0) ? 1 : 0;
-    rows.push_back({float(o.alpha_presence), float(o.alpha_frequency), float(o.alpha_decay),
-                    float(1.44269504088896340736 / o.temperature), k, float(p),
-                    o.force_reasoning && step >= 1 && step <= 2,
-                    slot, skip_penalties});
+    rwkv_sampling::RowSamplingOptions row_opt{
+        float(o.alpha_presence), float(o.alpha_frequency), float(o.alpha_decay),
+        float(1.44269504088896340736 / o.temperature), k, float(p),
+        o.force_reasoning && step >= 1 && step <= 2,
+        slot, skip_penalties};
     if (o.scores) {
       scoring = true;
-      rows.back().score_target = o.scores->targets.empty() ? -1 : o.scores->targets.at(steps[i]);
+      row_opt.score_target = o.scores->targets.empty() ? -1 : o.scores->targets.at(steps[i]);
     }
+    std::memcpy(penalties.scratch_row_options_bytes.data() + i * sizeof(row_opt),
+                &row_opt, sizeof(row_opt));
   }
-  const std::size_t opt_bytes = rows.size() * sizeof(rows[0]);
   const bool options_changed =
       penalties.cached_row_options_bytes.size() != opt_bytes ||
       penalties.row_options.n < opt_bytes ||
       (opt_bytes > 0 &&
-       std::memcmp(penalties.cached_row_options_bytes.data(), rows.data(),
+       std::memcmp(penalties.cached_row_options_bytes.data(),
+                   penalties.scratch_row_options_bytes.data(),
                    opt_bytes) != 0);
   if (options_changed) {
     penalties.row_options.resize(opt_bytes, "allocate row sampling options");
@@ -199,21 +202,19 @@ std::vector<int> sample_rows_indexed(
                                                    penalties.pinned_options_cap,
                                                    opt_bytes);
     if (pinned_opts != nullptr && opt_bytes > 0) {
-      std::memcpy(pinned_opts, rows.data(), opt_bytes);
+      std::memcpy(pinned_opts, penalties.scratch_row_options_bytes.data(), opt_bytes);
       rwkv7_fast_v4::check_cuda(
           cudaMemcpyAsync(penalties.row_options.p, pinned_opts, opt_bytes,
                           cudaMemcpyHostToDevice, stream),
           "upload row sampling options");
-    } else {
+    } else if (opt_bytes > 0) {
       rwkv7_fast_v4::check_cuda(
-          cudaMemcpyAsync(penalties.row_options.p, rows.data(), opt_bytes,
+          cudaMemcpyAsync(penalties.row_options.p,
+                          penalties.scratch_row_options_bytes.data(), opt_bytes,
                           cudaMemcpyHostToDevice, stream),
           "upload row sampling options");
     }
-    penalties.cached_row_options_bytes.resize(opt_bytes);
-    if (opt_bytes > 0)
-      std::memcpy(penalties.cached_row_options_bytes.data(), rows.data(),
-                  opt_bytes);
+    penalties.cached_row_options_bytes.swap(penalties.scratch_row_options_bytes);
   }
   penalties.probs.resize(static_cast<std::size_t>(batch) * logits.vocab_size, "alloc sampler probs");
   penalties.outputs.resize(static_cast<std::size_t>(batch), "alloc sampler outputs");
@@ -285,12 +286,18 @@ void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
       dst_row < 0 || dst_row >= dst.batch_size)
     throw std::invalid_argument("invalid sampler row copy");
   [[maybe_unused]] HipCaptureGuard capture_guard;
-  rwkv7_fast_v4::check_cuda(cudaMemcpy(dst.penalties.p + size_t(dst_row) * dst.vocab_size,
-      src.penalties.p + size_t(src_row) * src.vocab_size,
-      src.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice), "move row penalties");
+  rwkv7_fast_v4::check_cuda(
+      cudaMemcpyAsync(dst.penalties.p + size_t(dst_row) * dst.vocab_size,
+                      src.penalties.p + size_t(src_row) * src.vocab_size,
+                      src.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, nullptr),
+      "move row penalties");
   const auto bytes = rwkv_sampling::rand_state_bytes(1);
-  rwkv7_fast_v4::check_cuda(cudaMemcpy(dst.rand_states.p + dst_row * bytes,
-      src.rand_states.p + src_row * bytes, bytes, cudaMemcpyDeviceToDevice), "move row RNG");
+  rwkv7_fast_v4::check_cuda(
+      cudaMemcpyAsync(dst.rand_states.p + dst_row * bytes,
+                      src.rand_states.p + src_row * bytes, bytes,
+                      cudaMemcpyDeviceToDevice, nullptr),
+      "move row RNG");
+  rwkv7_fast_v4::check_cuda(cudaStreamSynchronize(nullptr), "sync moved sampler row");
 }
 
 int sampler_row_capacity(const SamplerPenaltyState& state) {

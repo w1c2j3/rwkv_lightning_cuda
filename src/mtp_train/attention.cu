@@ -1,17 +1,10 @@
 #include "mtp.hpp"
-#include <cub/block/block_reduce.cuh>
-#include <math_constants.h>
+#include "rwkv/runtime/gpu_primitives.hpp"
+#include <cmath>
 
 namespace mtp_train {
 namespace {
 constexpr int Threads = 128;
-using Reduce = cub::BlockReduce<float, Threads>;
-
-__device__ float warp_sum(float x) {
-  for (int s = 16; s; s /= 2)
-    x += __shfl_xor_sync(0xffffffff, x, s);
-  return x;
-}
 
 // Depth d at anchor t sees depth 0 through t, then the d temporary
 // keys belonging to t. No draft can read a different anchor's future.
@@ -29,8 +22,7 @@ __global__ void sliding_attention(int depth, Branch branch, Tensor q,
   const int len = t + depth + 1 - begin;
   const int base = blockIdx.x * D;
   probs += blockIdx.x * Window;
-  __shared__ float score[Window], dy[D], scalar;
-  __shared__ typename Reduce::TempStorage tmp;
+  __shared__ float score[Window], dy[D];
   const float sigmoid = 1.f / (1.f + expf(-to_float(gate.x[base + c])));
   if constexpr (Backward) {
     dy[c] = y.g[base + c] * sigmoid;
@@ -46,41 +38,31 @@ __global__ void sliding_attention(int depth, Branch branch, Tensor q,
     for (int k = lane; k < D; k += 32)
       dot +=
           to_float(src[j + k]) * (Backward ? dy[k] : to_float(q.x[base + k]));
-    dot = warp_sum(dot);
+    dot = rwkv_gpu::warp_sum32_bcast(dot);
     if (!lane)
       score[i] = dot;
   }
   __syncthreads();
   if constexpr (!Backward) {
-    float mx = -CUDART_INF_F;
+    float mx = -INFINITY;
     for (int i = c; i < len; i += Threads)
       mx = fmaxf(mx, score[i]);
-    mx = Reduce(tmp).Reduce(mx, [](float a, float b) { return fmaxf(a, b); });
-    if (!c)
-      scalar = mx;
-    __syncthreads();
+    mx = rwkv_gpu::block_max_t<Threads, 0>(mx);
     float den = 0;
     for (int i = c; i < len; i += Threads) {
-      score[i] = expf((score[i] - scalar) * rsqrtf(float(D)));
+      score[i] = expf((score[i] - mx) * rsqrtf(float(D)));
       den += score[i];
     }
-    den = Reduce(tmp).Sum(den);
-    __syncthreads();
-    if (!c)
-      scalar = 1.f / den;
-    __syncthreads();
+    const float inv_den = 1.f / rwkv_gpu::block_sum_t<Threads, 1>(den);
     for (int i = c; i < len; i += Threads)
-      probs[i] = score[i] * scalar;
+      probs[i] = score[i] * inv_den;
   } else {
     float dot = 0;
     for (int i = c; i < len; i += Threads)
       dot += probs[i] * score[i];
-    dot = Reduce(tmp).Sum(dot);
-    if (!c)
-      scalar = dot;
-    __syncthreads();
+    dot = rwkv_gpu::block_sum_t<Threads, 0>(dot);
     for (int i = c; i < len; i += Threads)
-      score[i] = probs[i] * (score[i] - scalar) * rsqrtf(float(D));
+      score[i] = probs[i] * (score[i] - dot) * rsqrtf(float(D));
   }
   __syncthreads();
   float out = 0;
