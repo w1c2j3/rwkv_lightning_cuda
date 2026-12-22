@@ -96,9 +96,10 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
       free_b > safety_reserve ? (free_b - safety_reserve) : 0;
 
   constexpr int chunk_meta_limit = 4096;
-  const int req_chunks =
-      std::max(1, std::min(std::max(old_chunk_cap, needed_chunks),
-                           chunk_meta_limit));
+  constexpr int min_chunk_meta = 256;
+  const int req_chunks = std::max(
+      min_chunk_meta,
+      std::min(std::max(old_chunk_cap, needed_chunks), chunk_meta_limit));
   const size_t req_lanes = std::max<size_t>(
       size_t(B), std::max(old_lane_cap, needed_lanes));
   const size_t req_rows = std::max<size_t>(
