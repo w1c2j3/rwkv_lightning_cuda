@@ -38,6 +38,9 @@ using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamEndCapture hipStreamEndCapture
+#define cudaStreamIsCapturing hipStreamIsCapturing
+using cudaStreamCaptureStatus = hipStreamCaptureStatus;
+constexpr auto cudaStreamCaptureStatusNone = hipStreamCaptureStatusNone;
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaGraphInstantiate hipGraphInstantiate
 #define cudaGraphLaunch hipGraphLaunch

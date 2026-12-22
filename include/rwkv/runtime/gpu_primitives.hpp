@@ -65,6 +65,30 @@ __device__ __forceinline__ float shfl_bcast(float v, int src_lane, int width = k
 #endif
 }
 
+__device__ __forceinline__ float shfl_up(float v, int offset, int width = kWaveSize) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return __shfl_up(v, offset, width);
+#else
+  return __shfl_up_sync(0xffffffffu, v, offset, width);
+#endif
+}
+
+__device__ __forceinline__ float fadd_rn(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return a + b;
+#else
+  return __fadd_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float fmul_rn(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return a * b;
+#else
+  return __fmul_rn(a, b);
+#endif
+}
+
 // 32-lane sub-warp sum (works identically on CUDA, RDNA Wave32, and CDNA Wave64).
 __device__ __forceinline__ float warp_sum32(float v) {
 #pragma unroll

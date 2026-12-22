@@ -29,6 +29,34 @@ __device__ __forceinline__ void st8(bf16 *p, Bf16x8 val) {
   *reinterpret_cast<uint4 *>(p) = r.u;
 }
 
+__device__ __forceinline__ float2 bf16x2_to_float2(unsigned int raw) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  union {
+    unsigned int u;
+    bf16 v[2];
+  } p;
+  p.u = raw;
+  return make_float2(to_float(p.v[0]), to_float(p.v[1]));
+#else
+  return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw));
+#endif
+}
+
+__device__ __forceinline__ unsigned int float2_to_bf16x2(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  union {
+    unsigned int u;
+    bf16 v[2];
+  } p;
+  p.v[0] = to_bf16(a);
+  p.v[1] = to_bf16(b);
+  return p.u;
+#else
+  const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const unsigned int *>(&h);
+#endif
+}
+
 #endif  // defined(__CUDACC__) || defined(__HIPCC__)
 
 }  // namespace rwkv_bf16_training
