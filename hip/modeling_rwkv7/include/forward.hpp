@@ -1,7 +1,7 @@
 #pragma once
 
 #include "weights.hpp"
-#include "rwkv/runtime/pinned_host_buffer.hpp"
+#include "rwkv/modeling/forward_common.hpp"
 #include "rwkv/runtime/rwkv_miss.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 #include <cstdint>
@@ -114,16 +114,9 @@ struct ForwardWorkspace {
   DeviceBuffer<std::int32_t> dev_token_ids;
   DeviceBuffer<unsigned char> lt;
   hipStream_t stream = nullptr;
-  // Persistent metadata buffers for indexed decode & varlen hybrid forward.
-  DeviceBuffer<int32_t> d_tokens;
-  DeviceBuffer<int32_t> d_slot_indices;
-  DeviceBuffer<int32_t> v_tokens;
-  DeviceBuffer<int32_t> d_cu_seqlens;
-  DeviceBuffer<int32_t> v_slot_indices;
-  DeviceBuffer<int32_t> d_token_prev_slot;
-  DeviceBuffer<int32_t> d_seq_last_tok;
-  DeviceBuffer<int32_t> d_output_tok_indices;
-  DeviceBuffer<int32_t> d_output_slots;
+  // Coalesced persistent metadata buffers for indexed decode & varlen forward.
+  DeviceBuffer<int32_t> d_decode_meta;
+  DeviceBuffer<int32_t> d_varlen_meta;
   // Adapter scratch referenced by captured launches. A replayed graph keeps the
   // pointer it was recorded with, so this scratch lives in the workspace (not in
   // the forward call frame) and is only grown outside a capture.
@@ -136,16 +129,8 @@ struct ForwardWorkspace {
   // change anywhere in the process retires these graphs on the next call.
   std::uint64_t adapter_epoch = 0;
   // Decode graphs captured for this workspace; bounded like the CUDA backend.
-  std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> decode_graphs;
-  std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> indexed_decode_graphs;
-  DecodeGraphKey last_eager_key;
-  std::thread::id last_eager_thread{};
-  bool has_last_eager = false;
-  bool graph_capture_failed = false;
-  DecodeGraphKey last_indexed_eager_key;
-  std::thread::id last_indexed_eager_thread{};
-  bool has_last_indexed_eager = false;
-  bool indexed_graph_capture_failed = false;
+  GraphCache<DecodeGraphKey, DecodeGraphKeyHash> decode_graphs;
+  GraphCache<DecodeGraphKey, DecodeGraphKeyHash> indexed_decode_graphs;
 
   ForwardWorkspace() {
     check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create backend stream");
@@ -153,13 +138,7 @@ struct ForwardWorkspace {
   ForwardWorkspace(const ForwardWorkspace&) = delete;
   ForwardWorkspace& operator=(const ForwardWorkspace&) = delete;
   ~ForwardWorkspace() {
-    for (auto& item : decode_graphs) {
-      if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
-    }
     decode_graphs.clear();
-    for (auto& item : indexed_decode_graphs) {
-      if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
-    }
     indexed_decode_graphs.clear();
     if (stream != nullptr) {
       rwkv_gpu::check_cleanup(hipStreamDestroy(stream), "destroy backend stream");

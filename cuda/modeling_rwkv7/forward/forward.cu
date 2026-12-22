@@ -1,12 +1,11 @@
 #include "adapter_table.hpp"
-#include "pinned_host_buffer.hpp"
+#include "rwkv/modeling/forward_common.hpp"
 #include "rwkv_asym_a16.cuh"
 #include "forward.hpp"
 #include "mtp_config.hpp"
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
 #include <array>
-#include <thread>
 
 namespace rwkv7_server::modeling {
 
@@ -120,27 +119,12 @@ struct DecodeGraphKeyHash {
   }
 };
 
-int select_decode_bucket(int active_B) {
-  static constexpr int kBuckets[] = {
-      1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512};
-  for (int b : kBuckets) {
-    if (b >= active_B) return b;
-  }
-  return ((active_B + 63) / 64) * 64;
-}
-
-bool env_flag_enabled(const char* name) {
-  const char* v = std::getenv(name);
-  if (v == nullptr) return true;
-  return !(v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
-}
-
 bool cuda_graphs_enabled() {
-  return env_flag_enabled("RWKV_CUDA_GRAPH");
+  return env_flag_default_on("RWKV_CUDA_GRAPH");
 }
 
 bool prefill_graphs_enabled() {
-  return env_flag_enabled("RWKV_PREFILL_GRAPH");
+  return env_flag_default_on("RWKV_PREFILL_GRAPH");
 }
 
 bool allow_3way_rkv() {
@@ -186,95 +170,12 @@ bool allow_fuse_relu2() {
   return enabled;
 }
 
-const void* head_weight_data_ptr(const GpuTensor* head_w) {
-  if (head_w->is_int8()) return static_cast<const void*>(head_w->i8.p);
-  if (head_w->is_asym()) return static_cast<const void*>(head_w->planes.p);
-  return static_cast<const void*>(head_w->f16.p);
-}
-
 W8BLayout tensor_w8_layout(const GpuTensor* tensor) {
   if (tensor->i8_packed) return W8BLayout::PackedNK;
   return tensor->i8_transposed ? W8BLayout::KN : W8BLayout::NK;
 }
 
-struct GraphCache {
-  std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> graphs;
-  DecodeGraphKey last_eager_key{};
-  std::thread::id last_eager_thread{};
-  bool has_last_eager = false;
-  bool capture_failed = false;
-
-  ~GraphCache() {
-    clear();
-  }
-
-  void clear() {
-    for (auto& kv : graphs) {
-      if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
-    }
-    graphs.clear();
-  }
-};
-
-template <class EnqueueFn>
-bool try_run_cached_graph(
-    GraphCache& cache,
-    const DecodeGraphKey& key,
-    std::size_t max_entries,
-    cudaStream_t stream,
-    bool sync_stream,
-    EnqueueFn&& enqueue_body) {
-  auto git = cache.graphs.find(key);
-  if (git != cache.graphs.end() && git->second != nullptr) {
-    check_cuda(cudaGraphLaunch(git->second, stream), "launch cached forward graph");
-    if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
-    return true;
-  }
-
-  const std::thread::id cur_tid = std::this_thread::get_id();
-  if (cache.has_last_eager &&
-      cache.last_eager_thread == cur_tid &&
-      cache.last_eager_key == key) {
-    check_cuda(cudaStreamSynchronize(stream), "pre-capture forward sync");
-    const cudaError_t cap_err =
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-    if (cap_err == cudaSuccess) {
-      cudaGraph_t graph = nullptr;
-      try {
-        enqueue_body(true);
-      } catch (...) {
-        cudaStreamEndCapture(stream, &graph);
-        if (graph) cudaGraphDestroy(graph);
-        throw;
-      }
-      const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
-      if (end_err == cudaSuccess && graph != nullptr) {
-        cudaGraphExec_t exec = nullptr;
-        const cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
-        cudaGraphDestroy(graph);
-        graph = nullptr;
-        if (inst_err == cudaSuccess && exec != nullptr) {
-          if (cache.graphs.size() >= max_entries) {
-            cache.clear();
-          }
-          cache.graphs.emplace(key, exec);
-          check_cuda(cudaGraphLaunch(exec, stream), "launch captured forward graph");
-          if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
-          return true;
-        }
-      }
-      if (graph != nullptr) cudaGraphDestroy(graph);
-    }
-    // Capture failed (e.g. external profiler mode): clear error and fall back cleanly.
-    (void)cudaGetLastError();
-    cache.capture_failed = true;
-  } else {
-    cache.last_eager_key = key;
-    cache.last_eager_thread = cur_tid;
-    cache.has_last_eager = true;
-  }
-  return false;
-}
+using CudaGraphCache = GraphCache<DecodeGraphKey, DecodeGraphKeyHash>;
 
 struct ForwardResources {
   // Dedicated arenas + metadata buffers isolate T=1 decode (dense & indexed),
@@ -299,9 +200,9 @@ struct ForwardResources {
   PinnedHostBuffer host_meta[2];
   int meta_slot = 0;
   cudaStream_t stream = nullptr;
-  GraphCache decode_graphs;
-  GraphCache prefill_graphs;
-  GraphCache indexed_decode_graphs;
+  CudaGraphCache decode_graphs;
+  CudaGraphCache prefill_graphs;
+  CudaGraphCache indexed_decode_graphs;
 
   ~ForwardResources() {
     decode_graphs.clear();
@@ -318,106 +219,6 @@ struct ForwardResources {
     }
   }
 };
-
-struct ArenaBuffers {
-  half* x0;
-  half* x1;
-  half* xx0;
-  half* xx1;
-  half* xr;
-  half* xw;
-  half* xk;
-  half* xv;
-  half* xa;
-  half* xg;
-  half* r;
-  half* k;
-  half* v_base;
-  half* v_first;
-  half* v_out;
-  half* w1;
-  half* a1;
-  half* g1;
-  half* v1;
-  half* w12;
-  half* a12;
-  half* g;
-  half* w_raw;
-  half* k2;
-  half* neg_kk;
-  half* kka;
-  half* y;
-  half* y2;
-  half* att_out;
-  half* x_after_att;
-  half* ln2_out;
-  half* mixed;
-  half* hid;
-  half* cmix_out;
-  half* final_x;
-  half* logits_f16;
-};
-
-ArenaBuffers allocate_arena_buffers(
-    HalfArena& arena, int rows, int output_rows, const ModelDims& dims) {
-  const int C = dims.channels;
-  const int V = dims.vocab;
-  const int F = dims.ffn;
-  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
-  arena.allocate(row_elems * 21 +
-                 static_cast<std::size_t>(output_rows) * C +
-                 static_cast<std::size_t>(rows) * F +
-                 static_cast<std::size_t>(rows) * kLowrankMax * 4 +
-                 static_cast<std::size_t>(output_rows) * V);
-  ArenaBuffers b{};
-  b.x0 = arena.take(row_elems, "x0");
-  b.x1 = arena.take(row_elems, "x1");
-  b.xx0 = arena.take(row_elems, "xx0");
-  b.xx1 = arena.take(row_elems, "xx1");
-  b.xr = arena.take(row_elems, "xr");
-  b.xw = arena.take(row_elems, "xw");
-  b.xk = arena.take(row_elems, "xk");
-  b.xv = arena.take(row_elems, "xv");
-  b.xa = arena.take(row_elems, "xa");
-  b.xg = arena.take(row_elems, "xg");
-  b.r = arena.take(row_elems, "r");
-  b.k = arena.take(row_elems, "k");
-  b.v_base = arena.take(row_elems, "v_base");
-  b.v_first = arena.take(row_elems, "v_first");
-  b.v_out = arena.take(row_elems, "v_out");
-  b.w1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "w1");
-  b.a1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "a1");
-  b.g1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "g1");
-  b.v1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "v1");
-  b.w12 = arena.take(row_elems, "w12");
-  b.a12 = arena.take(row_elems, "a12");
-  b.g = arena.take(row_elems, "g");
-  b.w_raw = arena.take(row_elems, "w_raw");
-  b.k2 = b.xr;
-  b.neg_kk = b.xw;
-  b.kka = b.xk;
-  b.y = b.xv;
-  b.y2 = b.xa;
-  b.att_out = b.xg;
-  b.x_after_att = b.w12;
-  b.ln2_out = b.r;
-  b.mixed = b.k;
-  b.hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
-  b.cmix_out = b.v_base;
-  b.final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
-  b.logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
-  return b;
-}
-
-void ensure_adapter_lease(GenerationState& state, const ModelDims& dims) {
-  if (state.adapter && !state.adapter_gpu) {
-    validate_adapter_dims(*state.adapter, dims);
-    state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(
-        *state.adapter, &state.adapter_cold);
-    if (state.adapter_cold)
-      state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
-  }
-}
 
 // Single-adapter forwards (prefill) use the same kernels with every row on
 // slot 0. The device table is cached in the workspace and keyed by the lease
@@ -447,12 +248,6 @@ std::shared_ptr<ForwardResources> ensure_workspace(DeviceLogits& out) {
   resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
   return resources;
 }
-
-enum class ForwardMode {
-  Dense,
-  IndexedDecode,
-  Varlen,
-};
 
 struct ForwardBodyContext {
   ForwardMode mode = ForwardMode::Dense;
@@ -1068,43 +863,13 @@ void run_backend_forward(
   const auto& dims = weights.dims;
   ensure_adapter_lease(state, dims);
 
-  int B = 0;
-  int T = 0;
-  if (embed_in != nullptr) {
-    if (embed_in->d_embeds == nullptr) {
-      throw std::runtime_error("d_embeds must not be null");
-    }
-    if (embed_in->B <= 0 || embed_in->T <= 0) {
-      throw std::runtime_error("embedding batch_size and seq_len must be positive");
-    }
-    B = embed_in->B;
-    T = embed_in->T;
-  } else {
-    B = static_cast<int>(token_batches.size());
-    if (B <= 0) {
-      throw std::runtime_error("token_batches must not be empty");
-    }
-    T = static_cast<int>(token_batches.front().size());
-    if (T <= 0) {
-      throw std::runtime_error("token batch length must be positive");
-    }
-    for (const auto& batch : token_batches) {
-      if (static_cast<int>(batch.size()) != T) {
-        throw std::runtime_error("all token batches must share the same length");
-      }
-    }
-  }
-  if (state.batch_size != B) {
-    throw std::runtime_error("state batch size mismatch");
-  }
-  // Rows per layer block: a packed decode group keeps spare slot capacity.
-  const int S = state_row_stride(state);
-  if (S < B) {
-    throw std::runtime_error("state row capacity is smaller than the batch");
-  }
-  if (state.wkv32 != use_wkv32) {
-    throw std::runtime_error("state wkv precision mismatch");
-  }
+  const DenseForwardShape shape =
+      validate_dense_forward_shape(token_batches, embed_in, state, use_wkv32, verify);
+  const int B = shape.B;
+  const int T = shape.T;
+  const int S = shape.S;
+  const int rows = shape.rows;
+  const int output_rows = shape.output_rows;
 
   Case run;
   run.B = B;
@@ -1114,10 +879,6 @@ void run_backend_forward(
   const int C = dims.channels;
   const int V = dims.vocab;
   PathConfig path = select_path(run, C);
-  const int rows = B * T;
-  if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
-    throw std::invalid_argument("invalid MTP verification shape");
-  const int output_rows = verify ? rows : B;
 
   auto resources = ensure_workspace(out);
   HalfArena& active_arena = (T == 1) ? resources->decode_arena : resources->prefill_arena;
@@ -1240,7 +1001,7 @@ void run_backend_forward(
   ctx.embed_in = embed_in;
   ctx.verify = verify;
 
-  GraphCache& graph_cache = (T == 1) ? resources->decode_graphs : resources->prefill_graphs;
+  CudaGraphCache& graph_cache = (T == 1) ? resources->decode_graphs : resources->prefill_graphs;
   const bool graph_eligible =
       embed_in == nullptr &&
       (verify || T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
@@ -1267,8 +1028,9 @@ void run_backend_forward(
         nullptr,
         use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr,
         verify ? *verify : VerifyOutputs{}};
-    if (try_run_cached_graph(graph_cache, key, (T == 1) ? 256 : 128, stream, sync_stream,
+    if (try_run_cached_graph(graph_cache, key, (T == 1) ? 256 : 128, stream,
                              [&](bool capturing) { enqueue_forward_body_shared(ctx, capturing); })) {
+      if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
       return;
     }
   }
@@ -1291,27 +1053,10 @@ void run_backend_forward_indexed_decode(
   const auto& dims = weights.dims;
   ensure_adapter_lease(state, dims);
 
-  const int active_B = static_cast<int>(token_batch.size());
-  if (active_B <= 0 || static_cast<int>(slot_indices.size()) != active_B) {
-    throw std::runtime_error("indexed decode batch/slot size mismatch");
-  }
-  const int S = state_row_stride(state);
-  if (S <= 0 || state.wkv32 != use_wkv32) {
-    throw std::runtime_error("indexed decode state invalid or precision mismatch");
-  }
   const int C = dims.channels;
   const int V = dims.vocab;
-
-  for (int i = 0; i < active_B; ++i) {
-    if (token_batch[static_cast<std::size_t>(i)] < 0 ||
-        token_batch[static_cast<std::size_t>(i)] >= V) {
-      throw std::runtime_error("token id out of range");
-    }
-    if (slot_indices[static_cast<std::size_t>(i)] < 0 ||
-        slot_indices[static_cast<std::size_t>(i)] >= S) {
-      throw std::runtime_error("indexed decode slot out of range");
-    }
-  }
+  const int active_B = static_cast<int>(token_batch.size());
+  const int S = validate_indexed_decode_inputs(token_batch, slot_indices, state, use_wkv32, V);
 
   auto resources = ensure_workspace(out);
   resources->ensure_stream();
@@ -1344,49 +1089,18 @@ void run_backend_forward_indexed_decode(
 
   const ArenaBuffers buf = allocate_arena_buffers(resources->decode_arena, rows, output_rows, dims);
 
-  const std::size_t meta_ints = static_cast<std::size_t>(B) * 2;
-  resources->d_decode_meta.resize(std::max<std::size_t>(meta_ints, 512), "alloc indexed decode meta");
-  int32_t* d_tokens_ptr = resources->d_decode_meta.p;
-  int32_t* d_slots_ptr = resources->d_decode_meta.p + B;
-
   const bool use_gpu_emb = (weights.gpu_emb_ln0_f16.p != nullptr);
-  if (!use_gpu_emb && weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
-    throw std::runtime_error("cpu emb+ln0 table is not ready");
-  }
-
-  // Coalesce tokens + slot_indices into a single pinned H2D upload (2 -> 1 DMA).
   auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-  hmeta.resize(meta_ints * sizeof(int32_t));
-  auto* h_tokens = reinterpret_cast<int32_t*>(hmeta.p);
-  auto* h_slots = h_tokens + B;
-  for (int i = 0; i < active_B; ++i) {
-    h_tokens[i] = static_cast<int32_t>(token_batch[static_cast<std::size_t>(i)]);
-    h_slots[i] = slot_indices[static_cast<std::size_t>(i)];
-  }
-  for (int i = active_B; i < B; ++i) {
-    h_tokens[i] = 0;
-    h_slots[i] = -1;
-  }
-  check_cuda(
-      cudaMemcpyAsync(resources->d_decode_meta.p, hmeta.p,
-                      meta_ints * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
-      "upload indexed decode metadata");
+  const IndexedDecodeMetaPointers meta = stage_indexed_decode_metadata(
+      token_batch, slot_indices, B, hmeta, resources->d_decode_meta, stream);
 
   out.rows = S;
   out.vocab_size = V;
   out.values.resize(static_cast<std::size_t>(S) * V, "alloc indexed decode logits pool");
 
   if (!use_gpu_emb) {
-    const std::size_t host_x_bytes = static_cast<std::size_t>(B) * C * sizeof(std::uint16_t);
-    resources->host_x.resize(host_x_bytes);
-    auto* host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
-    for (int i = 0; i < B; ++i) {
-      const std::uint16_t* src =
-          weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(h_tokens[i]) * C;
-      std::copy(src, src + C, host_x_ptr + static_cast<std::size_t>(i) * C);
-    }
-    check_cuda(cudaMemcpyAsync(buf.x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
-               "copy indexed decode emb rows");
+    stage_cpu_emb_rows(weights.cpu_emb_ln0_f16, V, C, meta.h_tokens, B,
+                       resources->host_x, buf.x0, stream, "copy indexed decode emb rows");
   }
 
   ForwardBodyContext ctx{};
@@ -1407,8 +1121,8 @@ void run_backend_forward_indexed_decode(
   ctx.use_wkv32 = use_wkv32;
   ctx.cmix_sparse = &cmix_sparse;
   ctx.use_gpu_emb = use_gpu_emb;
-  ctx.d_tokens = d_tokens_ptr;
-  ctx.d_slots = d_slots_ptr;
+  ctx.d_tokens = meta.d_tokens;
+  ctx.d_slots = meta.d_slots;
   ctx.row_adapters = row_adapters;
   ctx.packed_adapters = packed_adapters;
   ctx.uniform_adapter = uniform_adapter;
@@ -1429,12 +1143,13 @@ void run_backend_forward_indexed_decode(
         state.elapsed.p,
         resources->lt_workspace.p,
         out.values.p,
-        d_tokens_ptr,
-        d_slots_ptr,
+        meta.d_tokens,
+        meta.d_slots,
         use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr,
         VerifyOutputs{}};
-    if (try_run_cached_graph(resources->indexed_decode_graphs, key, 64, stream, sync_stream,
+    if (try_run_cached_graph(resources->indexed_decode_graphs, key, 64, stream,
                              [&](bool capturing) { enqueue_forward_body_shared(ctx, capturing); })) {
+      if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync indexed decode stream");
       return;
     }
   }
@@ -1456,49 +1171,9 @@ void run_backend_forward_varlen(
   const auto& dims = weights.dims;
   ensure_adapter_lease(state, dims);
 
-  const int total_tokens = static_cast<int>(batch.tokens.size());
-  const int num_seqs = static_cast<int>(batch.slot_indices.size());
-  if (total_tokens <= 0 || num_seqs <= 0 ||
-      static_cast<int>(batch.cu_seqlens.size()) != num_seqs + 1 ||
-      batch.cu_seqlens.front() != 0 || batch.cu_seqlens.back() != total_tokens) {
-    throw std::runtime_error("invalid varlen batch metadata");
-  }
-  if (batch.num_decode_seqs < 0 || batch.num_decode_seqs > num_seqs) {
-    throw std::runtime_error("invalid varlen num_decode_seqs");
-  }
-  const int num_outputs = static_cast<int>(batch.output_seqs.size());
-  const bool scattered_outputs = !batch.output_slots.empty();
-  if (scattered_outputs && static_cast<int>(batch.output_slots.size()) != num_outputs) {
-    throw std::runtime_error("varlen output_seqs/output_slots mismatch");
-  }
-  const int S = state_row_stride(state);
-  if (S <= 0 || state.wkv32 != use_wkv32) {
-    throw std::runtime_error("varlen state invalid or precision mismatch");
-  }
-
   const int C = dims.channels;
   const int V = dims.vocab;
-
-  for (int i = 0; i < total_tokens; ++i) {
-    if (batch.tokens[static_cast<std::size_t>(i)] < 0 ||
-        batch.tokens[static_cast<std::size_t>(i)] >= V) {
-      throw std::runtime_error("varlen token id out of range");
-    }
-  }
-  int max_prefill_len = 0;
-  for (int s = 0; s < num_seqs; ++s) {
-    const int start = batch.cu_seqlens[static_cast<std::size_t>(s)];
-    const int end = batch.cu_seqlens[static_cast<std::size_t>(s + 1)];
-    const int len = end - start;
-    if (len <= 0) throw std::runtime_error("varlen sequence length must be positive");
-    const int slot = batch.slot_indices[static_cast<std::size_t>(s)];
-    if (slot < 0 || slot >= S) throw std::runtime_error("varlen slot out of range");
-    if (s < batch.num_decode_seqs) {
-      if (len != 1 || start != s) throw std::runtime_error("varlen decode prefix must have length 1");
-    } else if (len > max_prefill_len) {
-      max_prefill_len = len;
-    }
-  }
+  const VarlenForwardShape vshape = validate_varlen_batch(batch, state, use_wkv32, V);
 
   auto resources = ensure_workspace(out);
   resources->ensure_stream();
@@ -1511,114 +1186,37 @@ void run_backend_forward_varlen(
   if (uniform_adapter)
     refresh_uniform_table(*resources, *uniform_adapter, state.adapter->scale, dims, stream);
 
-  const int align = 16;
-  const int rows = (total_tokens <= 8) ? total_tokens : ((total_tokens + align - 1) & ~(align - 1));
-  const int output_rows = std::max(1, num_outputs);
-
   Case run;
   run.B = 1;
-  run.T = rows;
+  run.T = vshape.rows;
   run.wkv32 = use_wkv32;
   run.cmix_sparse = cmix_sparse;
   PathConfig path = select_path(run, C);
 
-  const ArenaBuffers buf = allocate_arena_buffers(resources->varlen_arena, rows, output_rows, dims);
+  const ArenaBuffers buf =
+      allocate_arena_buffers(resources->varlen_arena, vshape.rows, vshape.output_rows, dims);
 
-  // Stage all integer metadata into one pinned host buffer and upload in a single H2D DMA (7 -> 1).
-  // Pad [total_tokens, rows) with dummy token 0 and prev_slot = -1 so all GEMMs run on
-  // 16/64-aligned M without touching any real sequence's shift or WKV state.
-  const std::size_t n_tok = static_cast<std::size_t>(rows);
-  const std::size_t n_cu = static_cast<std::size_t>(num_seqs + 1);
-  const std::size_t n_seq = static_cast<std::size_t>(num_seqs);
-  const std::size_t n_out = static_cast<std::size_t>(output_rows);
-  const std::size_t off_tok = 0;
-  const std::size_t off_cu = off_tok + n_tok;
-  const std::size_t off_slots = off_cu + n_cu;
-  const std::size_t off_prev_slot = off_slots + n_seq;
-  const std::size_t off_last_tok = off_prev_slot + n_tok;
-  const std::size_t off_out_tok = off_last_tok + n_seq;
-  const std::size_t off_out_slots = off_out_tok + n_out;
-  const std::size_t total_meta_ints = off_out_slots + n_out;
-
-  resources->d_varlen_meta.resize(std::max<std::size_t>(total_meta_ints, 2048), "alloc varlen metadata");
   auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-  hmeta.resize(total_meta_ints * sizeof(int32_t));
-  auto* h_base = reinterpret_cast<int32_t*>(hmeta.p);
-  int32_t* h_tokens = h_base + off_tok;
-  int32_t* h_cu = h_base + off_cu;
-  int32_t* h_slots = h_base + off_slots;
-  int32_t* h_prev_slot = h_base + off_prev_slot;
-  int32_t* h_last_tok = h_base + off_last_tok;
-  int32_t* h_out_tok = h_base + off_out_tok;
-  int32_t* h_out_slots = h_base + off_out_slots;
-
-  for (int i = 0; i < total_tokens; ++i) {
-    h_tokens[i] = static_cast<int32_t>(batch.tokens[static_cast<std::size_t>(i)]);
-  }
-  for (int i = total_tokens; i < rows; ++i) {
-    h_tokens[i] = 0;
-    h_prev_slot[i] = -1;
-  }
-  for (int s = 0; s <= num_seqs; ++s) {
-    h_cu[s] = batch.cu_seqlens[static_cast<std::size_t>(s)];
-  }
-  for (int s = 0; s < num_seqs; ++s) {
-    const int start = batch.cu_seqlens[static_cast<std::size_t>(s)];
-    const int end = batch.cu_seqlens[static_cast<std::size_t>(s + 1)];
-    const int slot = batch.slot_indices[static_cast<std::size_t>(s)];
-    h_slots[s] = slot;
-    h_last_tok[s] = end - 1;
-    h_prev_slot[start] = slot;
-    for (int t = start + 1; t < end; ++t) {
-      h_prev_slot[t] = -1;
-    }
-  }
-  if (num_outputs > 0) {
-    for (int i = 0; i < num_outputs; ++i) {
-      const int seq = batch.output_seqs[static_cast<std::size_t>(i)];
-      if (seq < 0 || seq >= num_seqs) throw std::runtime_error("varlen output_seq out of range");
-      h_out_tok[i] = batch.cu_seqlens[static_cast<std::size_t>(seq + 1)] - 1;
-      h_out_slots[i] = scattered_outputs ? batch.output_slots[static_cast<std::size_t>(i)] : i;
-    }
-  } else {
-    h_out_tok[0] = 0;
-    h_out_slots[0] = -1;
-  }
-
-  check_cuda(
-      cudaMemcpyAsync(resources->d_varlen_meta.p, hmeta.p,
-                      total_meta_ints * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
-      "upload varlen metadata");
+  const VarlenMetaPointers meta = stage_varlen_metadata(
+      batch, vshape, hmeta, resources->d_varlen_meta, stream);
 
   out.vocab_size = V;
-  if (scattered_outputs) {
-    out.rows = S;
-    out.values.resize(static_cast<std::size_t>(S) * V, "alloc varlen scattered logits pool");
-  } else if (num_outputs > 0) {
-    out.rows = num_outputs;
-    out.values.resize(static_cast<std::size_t>(num_outputs) * V, "alloc varlen dense logits");
+  if (vshape.scattered_outputs) {
+    out.rows = vshape.S;
+    out.values.resize(static_cast<std::size_t>(vshape.S) * V, "alloc varlen scattered logits pool");
+  } else if (vshape.num_outputs > 0) {
+    out.rows = vshape.num_outputs;
+    out.values.resize(static_cast<std::size_t>(vshape.num_outputs) * V, "alloc varlen dense logits");
   } else {
     out.rows = 0;
   }
 
   const bool use_gpu_emb = (weights.gpu_emb_ln0_f16.p != nullptr);
   if (!use_gpu_emb) {
-    if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
-      throw std::runtime_error("cpu emb+ln0 table is not ready");
-    }
-    const std::size_t host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
-    resources->host_x.resize(host_x_bytes);
-    auto* host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
-    for (int i = 0; i < rows; ++i) {
-      const std::uint16_t* src =
-          weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(h_tokens[i]) * C;
-      std::copy(src, src + C, host_x_ptr + static_cast<std::size_t>(i) * C);
-    }
-    check_cuda(cudaMemcpyAsync(buf.x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
-               "copy varlen emb rows");
+    stage_cpu_emb_rows(weights.cpu_emb_ln0_f16, V, C, meta.h_tokens, vshape.rows,
+                       resources->host_x, buf.x0, stream, "copy varlen emb rows");
   }
 
-  const int32_t* d_base = resources->d_varlen_meta.p;
   ForwardBodyContext ctx{};
   ctx.mode = ForwardMode::Varlen;
   ctx.weights = &weights;
@@ -1630,26 +1228,26 @@ void run_backend_forward_varlen(
   ctx.buf = &buf;
   ctx.stream = stream;
   ctx.B = 1;
-  ctx.T = rows;
-  ctx.rows = rows;
-  ctx.output_rows = output_rows;
-  ctx.S = S;
+  ctx.T = vshape.rows;
+  ctx.rows = vshape.rows;
+  ctx.output_rows = vshape.output_rows;
+  ctx.S = vshape.S;
   ctx.use_wkv32 = use_wkv32;
   ctx.cmix_sparse = &cmix_sparse;
   ctx.use_gpu_emb = use_gpu_emb;
-  ctx.d_tokens = d_base + off_tok;
-  ctx.d_slots = d_base + off_slots;
+  ctx.d_tokens = meta.d_tokens;
+  ctx.d_slots = meta.d_slots;
   ctx.uniform_adapter = uniform_adapter;
-  ctx.total_tokens = total_tokens;
-  ctx.num_seqs = num_seqs;
+  ctx.total_tokens = vshape.total_tokens;
+  ctx.num_seqs = vshape.num_seqs;
   ctx.num_decode_seqs = batch.num_decode_seqs;
-  ctx.max_prefill_len = max_prefill_len;
-  ctx.num_outputs = num_outputs;
-  ctx.d_cu_seqlens = d_base + off_cu;
-  ctx.d_token_prev_slot = d_base + off_prev_slot;
-  ctx.d_seq_last_tok = d_base + off_last_tok;
-  ctx.d_output_tok_indices = d_base + off_out_tok;
-  ctx.d_output_slots = d_base + off_out_slots;
+  ctx.max_prefill_len = vshape.max_prefill_len;
+  ctx.num_outputs = vshape.num_outputs;
+  ctx.d_cu_seqlens = meta.d_cu_seqlens;
+  ctx.d_token_prev_slot = meta.d_token_prev_slot;
+  ctx.d_seq_last_tok = meta.d_seq_last_tok;
+  ctx.d_output_tok_indices = meta.d_output_tok_indices;
+  ctx.d_output_slots = meta.d_output_slots;
 
   enqueue_forward_body_shared(ctx, false);
 

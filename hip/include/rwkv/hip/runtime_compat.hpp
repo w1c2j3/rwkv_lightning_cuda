@@ -44,6 +44,8 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 constexpr auto cudaStreamCaptureStatusNone = hipStreamCaptureStatusNone;
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaGraphInstantiate hipGraphInstantiate
+#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
+#define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
