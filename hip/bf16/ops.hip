@@ -39,11 +39,19 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16* x,
     }
   };
   static thread_local Handle h;
+  const bool autotune = rwkv_hip_lt::autotune_enabled();
+  // Deterministic MI250 fast-path for low-rank backbone GEMMs (w1/w2, a1/a2,
+  // g1/g2, v1/v2) where rocBLAS beats hipBLASLt #0 (MT32x32x64) by 1.2x-1.7x.
+  const bool prefer_rocblas =
+      !autotune &&
+      ((!orig && N <= 256 && K >= 2048 && M >= 128 && M <= 384) ||
+       (N >= 2048 && ((K <= 256 && M >= 256) || (K <= 512 && M >= 384))));
   // Use cached hipBLASLt with Top-8 heuristic auto-tuning for large
   // MFMA-friendly shapes (covers backbone projections and FFN GEMMs on MI250).
   // Require M % 8 == 0 so unaligned packed tail chunks fall back to rocBLAS
   // instead of hitting vectorized Tensile GRVWB8 aperture faults on gfx90a.
-  if (M >= 64 && (M % 8 == 0) && (K % 8 == 0) && (N % 8 == 0) &&
+  if (!prefer_rocblas && M >= 64 && (M % 8 == 0) && (K % 8 == 0) &&
+      (N % 8 == 0) &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
@@ -51,7 +59,7 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16* x,
     auto key = std::make_tuple(M, K, N, orig, accumulate);
     auto [it, fresh] = h.cache.try_emplace(key);
     rwkv_hip_lt::Plan& plan = it->second;
-    const bool want_tune = rwkv_hip_lt::autotune_enabled() && !accumulate &&
+    const bool want_tune = autotune && !accumulate &&
                            (K >= 2048 || N >= 2048) && M >= 512 &&
                            (M % 256 == 0);
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
@@ -115,8 +123,13 @@ void gemm_raw(hipStream_t st, int M, int K, int N, const bf16* x,
   // LM-head active_rows (M > 64, M % 8 != 0), split zero-copy into an
   // 8-row-aligned hipBLASLt prefix and a 1..7-row rocBLAS tail. Output rows
   // are completely disjoint, preserving exact accumulation and rounding.
+  const bool prefer_rocblas =
+      !rwkv_hip_lt::autotune_enabled() &&
+      ((!orig && N <= 256 && K >= 2048 && M >= 128 && M <= 384) ||
+       (N >= 2048 && ((K <= 256 && M >= 256) || (K <= 512 && M >= 384))));
   const int m_tail = M & 7;
-  if (M > 64 && m_tail != 0 && (K & 7) == 0 && (N & 7) == 0 &&
+  if (!prefer_rocblas && M > 64 && m_tail != 0 && (K & 7) == 0 &&
+      (N & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
