@@ -340,7 +340,7 @@ void frozen_a_and_graph_safety() {
         near(ref_a_after_mutate[i], ref_a[i], 1e-6, "snapshot isolation after trainer update");
       check(cudaStreamDestroy(stream));
     } catch (...) {
-      cudaStreamDestroy(stream);
+      (void)cudaStreamDestroy(stream);
       throw;
     }
   }

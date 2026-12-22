@@ -230,11 +230,9 @@ __global__ void time_mix_backward_row_vec8_kernel(
   const std::size_t row_off8 = static_cast<std::size_t>(row) * C8;
   const std::size_t next_off8 = row_off8 + static_cast<std::size_t>(C8);
   uint4 *dx4 = reinterpret_cast<uint4 *>(dx) + row_off8;
-  const int count = FixedBranches > 0 ? FixedBranches : branches;
   for (int c = threadIdx.x; c < C8; c += blockDim.x) {
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-    for (int branch = 0; branch < count; ++branch) {
+    const auto accum_branch = [&](int branch) {
       const uint4 *grad4 =
           reinterpret_cast<const uint4 *>(select_ptr(grads, branch));
       const uint4 *mix4 =
@@ -252,6 +250,14 @@ __global__ void time_mix_backward_row_vec8_kernel(
         if (has_next)
           acc[k] += to_float(gnp[k]) * mix;
       }
+    };
+    if constexpr (FixedBranches > 0) {
+#pragma unroll
+      for (int branch = 0; branch < FixedBranches; ++branch)
+        accum_branch(branch);
+    } else {
+      for (int branch = 0; branch < branches; ++branch)
+        accum_branch(branch);
     }
     uint4 out_u;
     bf16 *op = reinterpret_cast<bf16 *>(&out_u);

@@ -18,7 +18,7 @@ namespace miss_detail {
 constexpr int threads = 256;
 constexpr int latent_chunk = 2 * threads;
 
-__global__ inline void reduce(int rows, int in, int rank, const half *x, float *s) {
+static __global__ void reduce(int rows, int in, int rank, const half *x, float *s) {
   const int q = blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= rows * rank)
     return;
@@ -141,7 +141,7 @@ __global__ void project_multirow(int rows, int in, int out, int rank,
 
 // A CTA shares the reduced input across 256 output channels. Inference needs
 // no global scratch, including decode. FP32 accumulation, one FP16 rounding.
-__global__ inline void project(int in, int out, int rank, float scale, const half *x,
+static __global__ void project(int in, int out, int rank, float scale, const half *x,
                                float *saved, bool read_saved, const half *d, half *y) {
   extern __shared__ float s[];
   const int row = blockIdx.y;
@@ -379,7 +379,7 @@ __device__ __forceinline__ void expand_output(int out, int rank, float scale,
   y[i] = __float2half_rn(fmaf(scale, delta, base));
 }
 
-__global__ inline void expand_kernel(int out, int chunks, int max_rank,
+static __global__ void expand_kernel(int out, int chunks, int max_rank,
                                      const int *row_slot, const Linear *table,
                                      const float *latent, half *y) {
   extern __shared__ float s[];
@@ -547,10 +547,16 @@ void forward(cudaStream_t stream, int rows, const Linear &w, const half *x,
   if (rows >= 4 && w.rank <= threads) {
     // Keep x read traffic near 1x by letting each CTA sweep output tiles while
     // reusing D across RowTile rows; only split outputs when rows is small.
+    // HIP CDNA GPUs (104-110 CUs/GCD) need more CTAs to saturate medium row counts.
+#ifdef RWKV_USE_HIP
+    constexpr int kTargetBlocks = 512;
+#else
+    constexpr int kTargetBlocks = 128;
+#endif
     const int row_tile = (rows >= 512 && w.rank <= 128) ? 4 : 2;
     const int row_blocks = (rows + row_tile - 1) / row_tile;
     const int out_blocks =
-        std::min(out_tiles, std::max(1, (128 + row_blocks - 1) / row_blocks));
+        std::min(out_tiles, std::max(1, (kTargetBlocks + row_blocks - 1) / row_blocks));
     const bool separate = s && out_blocks > 1;
     if (separate)
       reduce<<<(rows * w.rank + threads - 1) / threads, threads, 0, stream>>>(

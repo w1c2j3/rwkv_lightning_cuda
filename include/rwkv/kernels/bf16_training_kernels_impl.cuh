@@ -781,7 +781,7 @@ float *try_row_loss_scratch(cudaStream_t stream, int rows) {
       return nullptr;
     }
     if (buf.p)
-      cudaFree(buf.p);
+      (void)cudaFree(buf.p);
     buf.p = p;
     buf.n = alloc_n;
   }
