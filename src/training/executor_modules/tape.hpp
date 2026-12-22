@@ -19,6 +19,17 @@ struct OwnedTape {
                 float *shared_tape, std::size_t shared_tape_elems,
                 bool replay = true, float *shared_final = nullptr,
                 int lanes = 1, std::size_t own_wkv_tape_elems = 0);
+  // Lean multi-chunk selective activation pool: omits x (stored in x_window),
+  // xr/xk/xv/att_post/ffn_mixed (replayed cheaply on demand by NoRA when A is
+  // trainable), and shift/wkv_initial copies (stored in the window pool).
+  void allocate_selective(int total_rows, const FrozenBlockWeights &w,
+                          std::size_t own_wkv_tape_elems = 0);
+  BlockTapeView slice_selective(int row_off, int rows,
+                                const FrozenBlockWeights &w, bf16 *x_ptr,
+                                bf16 *v_first_ptr, float *wkv_ptr,
+                                std::size_t wkv_elems, float *wkv_replay_init,
+                                float *wkv_replay_final, bf16 *att_shift_ptr,
+                                bf16 *ffn_shift_ptr) const;
 };
 
 } // namespace rwkv_bf16_training::executor_detail

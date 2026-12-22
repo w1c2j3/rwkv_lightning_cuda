@@ -106,4 +106,91 @@ void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
   }
 }
 
+void OwnedTape::allocate_selective(int total_rows, const FrozenBlockWeights &w,
+                                   std::size_t own_wkv_tape_elems) {
+  const std::size_t row = static_cast<std::size_t>(total_rows) * w.channels;
+  auto alloc = [row](DeviceBuffer<bf16> &buffer, const char *name) {
+    buffer.resize(row, name);
+  };
+  alloc(ln1, "selective tape ln1");
+  alloc(r, "selective tape r");
+  alloc(raw_w, "selective tape raw_w");
+  alloc(k, "selective tape k");
+  alloc(v_base, "selective tape v_base");
+  alloc(v, "selective tape v");
+  alloc(alpha, "selective tape alpha");
+  alloc(neg_kk, "selective tape neg_kk");
+  alloc(wkv_k, "selective tape wkv_k");
+  alloc(kka, "selective tape kka");
+  w1_tanh.resize(static_cast<std::size_t>(total_rows) * w.rank_w,
+                 "selective tape w1 tanh");
+  g1_sigmoid.resize(static_cast<std::size_t>(total_rows) * w.rank_g,
+                    "selective tape g1 sigmoid");
+  if (w.rank_v > 0)
+    alloc(v_gate, "selective tape v gate");
+  alloc(wkv_y, "selective tape wkv y");
+  alloc(att_group_norm, "selective tape att group norm");
+  alloc(att_gate, "selective tape att gate");
+  alloc(x_after_att, "selective tape x after att");
+  alloc(ln2, "selective tape ln2");
+  ffn_hid.resize(static_cast<std::size_t>(total_rows) * w.ffn,
+                 "selective tape ffn hid");
+  for (int i = 0; i < rwkv_bf16_miss::TargetCount; ++i) {
+    if (w.miss[i].d && w.miss[i].rank > 0) {
+      miss_reduced[i].resize(static_cast<std::size_t>(total_rows) *
+                                 w.miss[i].rank,
+                             "selective adapter latent");
+    }
+  }
+  if (own_wkv_tape_elems > 0) {
+    owned_wkv_tape.resize(own_wkv_tape_elems, "selective WKV tape");
+  }
+}
+
+BlockTapeView OwnedTape::slice_selective(
+    int row_off, int rows, const FrozenBlockWeights &w, bf16 *x_ptr,
+    bf16 *v_first_ptr, float *wkv_ptr, std::size_t wkv_elems,
+    float *wkv_replay_init, float *wkv_replay_final, bf16 *att_shift_ptr,
+    bf16 *ffn_shift_ptr) const {
+  const std::size_t off_c = static_cast<std::size_t>(row_off) * w.channels;
+  BlockTapeView out{};
+  out.batch = 1;
+  out.time = rows;
+  out.x = x_ptr;
+  out.ln1 = ln1.p + off_c;
+  out.r = r.p + off_c;
+  out.raw_w = raw_w.p + off_c;
+  out.k = k.p + off_c;
+  out.v_base = v_base.p + off_c;
+  out.v_first = v_first_ptr;
+  out.v = v.p + off_c;
+  out.alpha = alpha.p + off_c;
+  out.neg_kk = neg_kk.p + off_c;
+  out.wkv_k = wkv_k.p + off_c;
+  out.kka = kka.p + off_c;
+  out.w1_tanh = w1_tanh.p + static_cast<std::size_t>(row_off) * w.rank_w;
+  out.g1_sigmoid =
+      g1_sigmoid.p + static_cast<std::size_t>(row_off) * w.rank_g;
+  out.v_gate = v_gate.p ? (v_gate.p + off_c) : nullptr;
+  out.wkv_y = wkv_y.p + off_c;
+  out.att_group_norm = att_group_norm.p + off_c;
+  out.att_gate = att_gate.p + off_c;
+  out.x_after_att = x_after_att.p + off_c;
+  out.ln2 = ln2.p + off_c;
+  out.ffn_hid = ffn_hid.p + static_cast<std::size_t>(row_off) * w.ffn;
+  out.wkv = {wkv_ptr, wkv_elems};
+  out.wkv_replay_initial = wkv_replay_init;
+  out.wkv_replay_final = wkv_replay_final;
+  out.nora_att_shift = att_shift_ptr;
+  out.nora_ffn_shift = ffn_shift_ptr;
+  for (int i = 0; i < rwkv_bf16_miss::TargetCount; ++i) {
+    out.miss_reduced[i] =
+        miss_reduced[i].p
+            ? (miss_reduced[i].p +
+               static_cast<std::size_t>(row_off) * w.miss[i].rank)
+            : nullptr;
+  }
+  return out;
+}
+
 } // namespace rwkv_bf16_training::executor_detail
