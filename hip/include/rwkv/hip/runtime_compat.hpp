@@ -19,6 +19,20 @@ inline bool is_cdna_arch(const char* arch) {
          std::strncmp(arch, "gfx941", 6) == 0 ||
          std::strncmp(arch, "gfx942", 6) == 0;
 }
+
+inline bool is_cdna_device() {
+  static thread_local int cached_dev = -1;
+  static thread_local bool cached_cdna = false;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  if (dev != cached_dev) {
+    hipDeviceProp_t prop{};
+    cached_cdna = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+                  is_cdna_arch(prop.gcnArchName);
+    cached_dev = dev;
+  }
+  return cached_cdna;
+}
 }  // namespace rwkv_hip
 
 using cudaError_t = hipError_t;

@@ -9,20 +9,6 @@
 namespace rwkv::hip {
 namespace {
 
-inline bool is_cdna_device() {
-  static thread_local int cached_dev = -1;
-  static thread_local bool cached_cdna = false;
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  if (dev != cached_dev) {
-    hipDeviceProp_t prop{};
-    cached_cdna = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
-                  rwkv_hip::is_cdna_arch(prop.gcnArchName);
-    cached_dev = dev;
-  }
-  return cached_cdna;
-}
-
 // One lane reads eight consecutive codes. W6 appends two 32-bit planes
 // to the 16 low-nibble bytes, so each lane needs a byte from each plane.
 template<int Bits>
@@ -382,76 +368,62 @@ void rwkv7_asym_linear_launch(hipStream_t stream, int M, int K, int N,
        bytes < rwkv7_asym_workspace_bytes(M, N, force_split_k)))
     throw std::invalid_argument("insufficient/misaligned SB6 workspace");
 
+  auto dispatch_bits = [&](auto fn) {
+    if (bits == 4) fn(std::integral_constant<int, 4>{});
+    else fn(std::integral_constant<int, 6>{});
+  };
   const bool x_aligned16 = (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0;
   const bool y_aligned8 = (reinterpret_cast<std::uintptr_t>(y) & 7u) == 0;
   auto* partial = static_cast<float*>(workspace);
   int splits = force_split_k;
 
-  if (M > 4 && (K & 31) == 0 && (N & 63) == 0 && x_aligned16 && y_aligned8 && is_cdna_device()) {
+  if (M > 4 && (K & 31) == 0 && (N & 63) == 0 && x_aligned16 && y_aligned8 &&
+      rwkv_hip::is_cdna_device() && (M + ((M <= 32) ? 31 : 63)) / ((M <= 32) ? 32 : 64) <= 65535) {
     const int bm = (M <= 32) ? 32 : 64;
     const int grid_x = N / 64;
     const int grid_y = (M + bm - 1) / bm;
-    if (grid_y <= 65535) {
-      if (splits == 0) {
-        splits = choose_auto_splits(M, N, groups, grid_x * grid_y, workspace, bytes);
-      }
-      const dim3 grid(grid_x, grid_y, splits);
-      if (bm == 32) {
-        if (bits == 4)
-          linear_cdna_mfma<4, 32><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-        else
-          linear_cdna_mfma<6, 32><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-      } else {
-        if (bits == 4)
-          linear_cdna_mfma<4, 64><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-        else
-          linear_cdna_mfma<6, 64><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-      }
-      if (splits > 1) {
-        const auto count = std::size_t(M) * N;
-        reduce<<<(count + 255) / 256, 256, 0, stream>>>(partial, y, count, splits);
-      }
-      return;
-    }
-  }
-
-  if (M <= 4 && (K & 31) == 0 && x_aligned16) {
+    if (splits == 0)
+      splits = choose_auto_splits(M, N, groups, grid_x * grid_y, workspace, bytes);
+    const dim3 grid(grid_x, grid_y, splits);
+    dispatch_bits([&](auto b_tag) {
+      constexpr int B = decltype(b_tag)::value;
+      if (bm == 32)
+        linear_cdna_mfma<B, 32><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
+      else
+        linear_cdna_mfma<B, 64><<<grid, 256, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
+    });
+  } else if (M <= 4 && (K & 31) == 0 && x_aligned16) {
     const int grid_x = (N - 1) / 4 + 1;
-    if (splits == 0) {
+    if (splits == 0)
       splits = choose_auto_splits(M, N, groups, grid_x, workspace, bytes);
-    }
     auto launch_vec = [&](auto rows_tag) {
       constexpr int R = decltype(rows_tag)::value;
       const dim3 grid(grid_x, (M - 1) / R + 1, splits);
-      if (bits == 4)
-        linear_vec_decode<4, R><<<grid, 128, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-      else
-        linear_vec_decode<6, R><<<grid, 128, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
+      dispatch_bits([&](auto b_tag) {
+        linear_vec_decode<decltype(b_tag)::value, R><<<grid, 128, 0, stream>>>(
+            M, K, N, x, q, sm, y, partial, splits);
+      });
     };
     if (M == 1) launch_vec(std::integral_constant<int, 1>{});
     else if (M == 2) launch_vec(std::integral_constant<int, 2>{});
     else launch_vec(std::integral_constant<int, 4>{});
-    if (splits > 1) {
-      const auto count = std::size_t(M) * N;
-      reduce<<<(count + 255) / 256, 256, 0, stream>>>(partial, y, count, splits);
-    }
-    return;
+  } else {
+    if (splits == 0) splits = 1;
+    auto launch = [&](auto rows_tag) {
+      constexpr int R = decltype(rows_tag)::value;
+      const dim3 grid((N - 1) / 4 + 1, (M - 1) / R + 1, splits);
+      if (grid.y > 65535) throw std::invalid_argument("SB6 linear grid too large");
+      dispatch_bits([&](auto b_tag) {
+        linear<decltype(b_tag)::value, R><<<grid, 128, 0, stream>>>(
+            M, K, N, x, q, sm, y, partial, splits);
+      });
+    };
+    if (M == 1) launch(std::integral_constant<int, 1>{});
+    else if (M == 2) launch(std::integral_constant<int, 2>{});
+    else if (M <= 4) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
   }
 
-  if (splits == 0) splits = 1;
-  auto launch = [&](auto rows) {
-    constexpr int R = decltype(rows)::value;
-    const dim3 grid((N - 1) / 4 + 1, (M - 1) / R + 1, splits);
-    if (grid.y > 65535) throw std::invalid_argument("SB6 linear grid too large");
-    if (bits == 4)
-      linear<4, R><<<grid, 128, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-    else
-      linear<6, R><<<grid, 128, 0, stream>>>(M, K, N, x, q, sm, y, partial, splits);
-  };
-  if (M == 1) launch(std::integral_constant<int, 1>{});
-  else if (M == 2) launch(std::integral_constant<int, 2>{});
-  else if (M <= 4) launch(std::integral_constant<int, 4>{});
-  else launch(std::integral_constant<int, 8>{});
   if (splits > 1) {
     const auto count = std::size_t(M) * N;
     reduce<<<(count + 255) / 256, 256, 0, stream>>>(partial, y, count, splits);

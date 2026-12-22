@@ -129,20 +129,23 @@ __global__ void sliding_attention_backward_kv(int rows, int depth, Branch branch
   const int c = threadIdx.x;
   const int doc_begin = layout ? layout[pos].begin : 0;
   const int t_end = min(rows, pos + Window - depth);
-  float dk0 = 0.f, dv0 = 0.f;
-  for (int t = pos; t < t_end; ++t) {
-    if (layout && layout[t].begin != doc_begin)
-      break;
-    const int begin_t = max(doc_begin, t + depth + 1 - Window);
-    const int i = pos - begin_t;
+  auto accum_kv_heads = [&](int t, int i, float &dk, float &dv) {
 #pragma unroll
     for (int g = 0; g < Group; ++g) {
       const size_t q_block = static_cast<size_t>(t) * H + kvh * Group + g;
       const size_t prob_idx = q_block * Window + i;
       const size_t q_off = q_block * D + c;
-      dk0 += dscore[prob_idx] * to_float(q.x[q_off]);
-      dv0 += probs[prob_idx] * dy_scaled[q_off];
+      dk += dscore[prob_idx] * to_float(q.x[q_off]);
+      dv += probs[prob_idx] * dy_scaled[q_off];
     }
+  };
+
+  float dk0 = 0.f, dv0 = 0.f;
+  for (int t = pos; t < t_end; ++t) {
+    if (layout && layout[t].begin != doc_begin)
+      break;
+    const int begin_t = max(doc_begin, t + depth + 1 - Window);
+    accum_kv_heads(t, pos - begin_t, dk0, dv0);
   }
   const size_t kv_off = (static_cast<size_t>(pos) * KV + kvh) * D + c;
   branch.key[0].g[kv_off] += dk0;
@@ -151,16 +154,8 @@ __global__ void sliding_attention_backward_kv(int rows, int depth, Branch branch
   if (depth > 0) {
     const int begin_pos = max(doc_begin, pos + depth + 1 - Window);
     for (int d = 1; d <= depth; ++d) {
-      const int i = (pos + d) - begin_pos;
       float dkd = 0.f, dvd = 0.f;
-#pragma unroll
-      for (int g = 0; g < Group; ++g) {
-        const size_t q_block = static_cast<size_t>(pos) * H + kvh * Group + g;
-        const size_t prob_idx = q_block * Window + i;
-        const size_t q_off = q_block * D + c;
-        dkd += dscore[prob_idx] * to_float(q.x[q_off]);
-        dvd += probs[prob_idx] * dy_scaled[q_off];
-      }
+      accum_kv_heads(pos, (pos + d) - begin_pos, dkd, dvd);
       branch.key[d].g[kv_off] += dkd;
       branch.value[d].g[kv_off] += dvd;
     }

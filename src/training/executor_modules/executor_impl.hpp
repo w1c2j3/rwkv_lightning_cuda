@@ -99,6 +99,7 @@ struct Executor::Impl {
   void reserve_sequence(int tokens);
   size_t stride1_row_capacity() const;
   void reserve_coarse_checkpoints(int count);
+  void reset_window_pool();
   void ensure_window_pool(int needed_chunks, size_t needed_rows,
                           size_t needed_lanes = 0);
   void clear_selective_cache();

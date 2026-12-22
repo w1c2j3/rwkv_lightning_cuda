@@ -33,6 +33,18 @@ void Executor::Impl::reserve_coarse_checkpoints(int count) {
   }
 }
 
+void Executor::Impl::reset_window_pool() {
+  win_chunk_cap = 0;
+  win_lane_cap = 0;
+  win_dout_cap = win_slot_rows = 0;
+  x_window = DeviceBuffer<bf16>{};
+  d_out_window = DeviceBuffer<bf16>{};
+  win_doc_start = DeviceBuffer<uint8_t>{};
+  win_wkv_init = DeviceBuffer<float>{};
+  win_shift_init = DeviceBuffer<bf16>{};
+  win_offsets = DeviceBuffer<int>{};
+}
+
 void Executor::Impl::clear_selective_cache() {
   selective_tapes.clear();
   selective_layers = 0;
@@ -74,15 +86,7 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
   const int old_chunk_cap = win_chunk_cap;
   const size_t old_lane_cap = win_lane_cap;
   const size_t old_dout_cap = win_dout_cap;
-  win_chunk_cap = 0;
-  win_lane_cap = 0;
-  win_dout_cap = win_slot_rows = 0;
-  x_window = DeviceBuffer<bf16>{};
-  d_out_window = DeviceBuffer<bf16>{};
-  win_doc_start = DeviceBuffer<uint8_t>{};
-  win_wkv_init = DeviceBuffer<float>{};
-  win_shift_init = DeviceBuffer<bf16>{};
-  win_offsets = DeviceBuffer<int>{};
+  reset_window_pool();
 
   size_t free_b = 0, total_b = 0;
   gpu_check(cudaMemGetInfo(&free_b, &total_b), "query VRAM for window pool");

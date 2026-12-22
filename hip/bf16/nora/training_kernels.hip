@@ -62,6 +62,24 @@ Blas& blas(hipStream_t stream) {
   return b;
 }
 
+inline bool use_rocblas_nt(bool autotune, bool out_f32, bool ta, bool tb,
+                           int M, int K) {
+  return !autotune && out_f32 && ta && !tb && !(M == 64 && K >= 256);
+}
+
+inline bool use_rocblas_exp(bool autotune, bool out_f32, bool ta, int M, int N,
+                            int K) {
+  return !autotune && !out_f32 && !ta && (M >= 256 || K <= 64) && K <= 512 &&
+         N >= 1024;
+}
+
+inline bool use_mfma_proj(bool autotune, bool out_f32, bool ta, float beta,
+                          int M, int N, int K) {
+  return !autotune && out_f32 && !ta && beta == 0.0f && K >= 2048 &&
+         (M <= 256 || N <= 64) && N >= 16 && N <= 512 &&
+         rwkv_hip::is_cdna_device();
+}
+
 // Row-major C[M,N] = alpha op(A)[M,K] op(B)[K,N] + beta C (leading dimensions
 // lda, ldb in elements), on column-major BLAS as C^T = op(B)^T op(A)^T.
 template <class C>
@@ -73,51 +91,39 @@ void product_single(hipStream_t stream, Blas& bl, bool ta, bool tb, int M,
   const hipblasOperation_t op_b = tb ? HIPBLAS_OP_T : HIPBLAS_OP_N;
   const hipblasOperation_t op_a = ta ? HIPBLAS_OP_T : HIPBLAS_OP_N;
   const bool autotune = rwkv_hip_lt::autotune_enabled();
+  auto run_rocblas = [&]() {
+    if (hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b, HIPBLAS_R_16B, ldb,
+                      a, HIPBLAS_R_16B, lda, &beta, c, rb_type, N,
+                      HIPBLAS_COMPUTE_32F,
+                      HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("NoRA hipblasGemmEx");
+  };
 
-  // Deterministic CDNA fast paths when inline hipBLASLt autotune is disabled
-  // (the default since 701e70e): avoids hipBLASLt heuristic #0's tiny N=16
-  // BSS macro-tiles (MT64x16x128 / MT256x16x32) with zero runtime timing.
-  if (!autotune) {
-    // 1. FP32 dB/dA (ta=true, tb=false): rocBLAS is 1.5x-8.7x faster than
-    // hipBLASLt #0 across almost all ranks and row counts on gfx90a.
-    if (out_f32 && ta && !tb && !(M == 64 && K >= 256)) {
-      if (hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b, HIPBLAS_R_16B,
-                        ldb, a, HIPBLAS_R_16B, lda, &beta, c, rb_type, N,
-                        HIPBLAS_COMPUTE_32F,
-                        HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("NoRA hipblasGemmEx");
-      return;
-    }
-    // 2. FP32 ds = alpha * g @ B (ta=false, tb=false, beta=0, large K):
-    // NN BSS hits MT256x16x32 (80-272 us). Transposing tiny B[K, N] into
-    // B^T[N, K] (4-12 us) unlocks the 3.3x-5.6x faster TN path below.
-    if constexpr (out_f32) {
-      if (!ta && !tb && beta == 0.0f && K >= 2048 && N >= 16 && N <= 512 &&
-          ldb == N && b != bl.twice.p && a != bl.twice.p) {
+  // Deterministic CDNA fast paths when inline hipBLASLt autotune is disabled:
+  // avoids hipBLASLt heuristic #0's tiny N=16 BSS macro-tiles (MT64x16x128 /
+  // MT256x16x32) with zero runtime timing.
+  if (use_rocblas_nt(autotune, out_f32, ta, tb, M, K) ||
+      use_rocblas_exp(autotune, out_f32, ta, M, N, K)) {
+    run_rocblas();
+    return;
+  }
+  if constexpr (out_f32) {
+    if (!autotune && !ta && beta == 0.0f && K >= 2048) {
+      // NN ds = alpha * g @ B: transpose tiny B[K, N] -> B^T[N, K] to use TN.
+      if (!tb && N >= 16 && N <= 512 && ldb == N && b != bl.twice.p &&
+          a != bl.twice.p) {
         bf16* b_t = bl.grow(bl.twice, size_t(N) * size_t(K));
         rwkv_hip_mfma::launch_transpose_bf16(stream, K, N, b, b_t);
         product_single(stream, bl, false, true, M, N, K, alpha, a, lda, b_t, K,
                        0.0f, c);
         return;
       }
-      // 3. FP32 s / transposed ds (ta=false, tb=true, beta=0, large K):
-      // For M <= 256 or N <= 64, hipBLASLt TN has no Split-K and starves 104
-      // CUs; our double-buffered Split-K MFMA kernel is 1.25x-1.86x faster.
-      if (!ta && tb && beta == 0.0f && K >= 2048 && (M <= 256 || N <= 64) &&
+      // TN s / transposed ds: Split-K MFMA saturates all CUs for small M or N.
+      if (tb && (M <= 256 || N <= 64) &&
           rwkv_hip_mfma::try_bf16_tn_splitk_f32(stream, M, N, K, alpha, a, lda,
                                                 b, ldb, bl.ws.p, bl.ws.n, c)) {
         return;
       }
-    }
-    // 4. BF16 y / dx expansions (ta=false, out_f32=false): rocBLAS beats
-    // hipBLASLt #0 by 1.2x-1.9x for M >= 256 or small K <= 64.
-    if (!out_f32 && !ta && (M >= 256 || K <= 64) && K <= 512 && N >= 1024) {
-      if (hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b, HIPBLAS_R_16B,
-                        ldb, a, HIPBLAS_R_16B, lda, &beta, c, rb_type, N,
-                        HIPBLAS_COMPUTE_32F,
-                        HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("NoRA hipblasGemmEx");
-      return;
     }
   }
 
@@ -193,11 +199,7 @@ void product_single(hipStream_t stream, Blas& bl, bool ta, bool tb, int M,
       return;
     }
   }
-  if (hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b, HIPBLAS_R_16B, ldb,
-                    a, HIPBLAS_R_16B, lda, &beta, c, rb_type, N,
-                    HIPBLAS_COMPUTE_32F,
-                    HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS)
-    throw std::runtime_error("NoRA hipblasGemmEx");
+  run_rocblas();
 }
 
 template <class C>
@@ -213,15 +215,11 @@ void product(hipStream_t stream, Blas& bl, bool ta, bool tb, int M, int N,
   // so the bulk of forward/dx/ds (M = rows) and FP32 dA/dB (K = rows) stays
   // on hipBLASLt instead of falling back to rocBLAS.
   const bool autotune = rwkv_hip_lt::autotune_enabled();
-  const bool direct_rocblas_nt =
-      !autotune && ta && !tb && out_f32 && !(M == 64 && K >= 256);
+  const bool direct_rocblas_nt = use_rocblas_nt(autotune, out_f32, ta, tb, M, K);
   const bool direct_rocblas_exp =
-      !autotune && !ta && !out_f32 && (M >= 256 || K <= 64) && K <= 512 &&
-      N >= 1024;
+      use_rocblas_exp(autotune, out_f32, ta, M, N, K);
   const bool direct_mfma_proj =
-      !autotune && out_f32 && !ta && beta == 0.0f && K >= 2048 &&
-      (M <= 256 || N <= 64) && N >= 16 && N <= 512 &&
-      rwkv_hip_mfma::is_cdna_device();
+      use_mfma_proj(autotune, out_f32, ta, beta, M, N, K);
   if (!direct_rocblas_exp && !direct_mfma_proj && !ta && M > 64 &&
       (M & 7) != 0 && N >= 16 && K >= 16 && (N & 7) == 0 && (K & 7) == 0 &&
       aligned16) {

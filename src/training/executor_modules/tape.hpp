@@ -18,7 +18,7 @@ struct OwnedTape {
   void allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
                 float *shared_tape, std::size_t shared_tape_elems,
                 bool replay = true, float *shared_final = nullptr,
-                int lanes = 1, std::size_t own_wkv_tape_elems = 0);
+                int lanes = 1);
   // Lean multi-chunk selective activation pool: omits x (stored in x_window),
   // xr/xk/xv/att_post/ffn_mixed (replayed cheaply on demand by NoRA when A is
   // trainable), and shift/wkv_initial copies (stored in the window pool).

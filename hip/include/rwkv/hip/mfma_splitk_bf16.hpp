@@ -11,20 +11,6 @@
 
 namespace rwkv_hip_mfma {
 
-inline bool is_cdna_device() {
-  static thread_local int cached_dev = -1;
-  static thread_local bool cached_cdna = false;
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  if (dev != cached_dev) {
-    hipDeviceProp_t prop{};
-    cached_cdna = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
-                  rwkv_hip::is_cdna_arch(prop.gcnArchName);
-    cached_dev = dev;
-  }
-  return cached_cdna;
-}
-
 // Coalesced bank-conflict-free 32x32 BF16 transpose: in[K, N] -> out[N, K].
 __global__ __launch_bounds__(256) inline void transpose_bf16_32x32_kernel(
     int K, int N, const std::uint16_t* __restrict__ in,
@@ -293,7 +279,7 @@ inline bool try_bf16_tn_splitk_f32(hipStream_t stream, int M, int N, int K,
                                    float alpha, const void* A, int lda,
                                    const void* B, int ldb, void* ws,
                                    std::size_t ws_bytes, float* C) {
-  if (!is_cdna_device() || !ws || M < 16 || N < 16 || K < 2048 ||
+  if (!rwkv_hip::is_cdna_device() || !ws || M < 16 || N < 16 || K < 2048 ||
       (N & 3) != 0 || (lda & 7) != 0 || (ldb & 7) != 0)
     return false;
   if (((reinterpret_cast<std::uintptr_t>(A) |

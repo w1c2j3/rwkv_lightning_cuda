@@ -1,56 +1,61 @@
 #include "tape.hpp"
+#include <string>
 
 namespace rwkv_bf16_training::executor_detail {
 
+namespace {
+
+void allocate_core_activations(OwnedTape &t, int rows,
+                               const FrozenBlockWeights &w,
+                               const char *prefix) {
+  const std::size_t row = static_cast<std::size_t>(rows) * w.channels;
+  auto alloc = [row, prefix](DeviceBuffer<bf16> &buffer, const char *suffix) {
+    const std::string label = std::string(prefix) + suffix;
+    buffer.resize(row, label.c_str());
+  };
+  alloc(t.ln1, " ln1");
+  alloc(t.r, " r");
+  alloc(t.raw_w, " raw_w");
+  alloc(t.k, " k");
+  alloc(t.v_base, " v_base");
+  alloc(t.v, " v");
+  alloc(t.alpha, " alpha");
+  alloc(t.neg_kk, " neg_kk");
+  alloc(t.wkv_k, " wkv_k");
+  alloc(t.kka, " kka");
+  t.w1_tanh.resize(static_cast<std::size_t>(rows) * w.rank_w,
+                   (std::string(prefix) + " w1 tanh").c_str());
+  t.g1_sigmoid.resize(static_cast<std::size_t>(rows) * w.rank_g,
+                      (std::string(prefix) + " g1 sigmoid").c_str());
+  if (w.rank_v > 0)
+    alloc(t.v_gate, " v gate");
+  alloc(t.wkv_y, " wkv y");
+  alloc(t.att_group_norm, " att group norm");
+  alloc(t.att_gate, " att gate");
+  alloc(t.x_after_att, " x after att");
+  alloc(t.ln2, " ln2");
+  t.ffn_hid.resize(static_cast<std::size_t>(rows) * w.ffn,
+                   (std::string(prefix) + " ffn hid").c_str());
+}
+
+} // namespace
+
 void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
                          float *shared_tape, std::size_t shared_tape_elems,
-                         bool replay, float *shared_final, int lanes,
-                         std::size_t own_wkv_tape_elems) {
+                         bool replay, float *shared_final, int lanes) {
   const std::size_t row = static_cast<std::size_t>(time) * w.channels;
   auto alloc = [row](DeviceBuffer<bf16> &buffer, const char *name) {
     buffer.resize(row, name);
   };
   alloc(x, "tune tape x");
-  alloc(ln1, "tune tape ln1");
-  alloc(r, "tune tape r");
-  alloc(raw_w, "tune tape raw_w");
-  alloc(k, "tune tape k");
-  alloc(v_base, "tune tape v_base");
-  alloc(v, "tune tape v");
-  alloc(alpha, "tune tape alpha");
-  alloc(neg_kk, "tune tape neg_kk");
-  alloc(wkv_k, "tune tape wkv_k");
-  alloc(kka, "tune tape kka");
-  w1_tanh.resize(static_cast<std::size_t>(time) * w.rank_w,
-                 "tune tape w1 tanh");
-  g1_sigmoid.resize(static_cast<std::size_t>(time) * w.rank_g,
-                    "tune tape g1 sigmoid");
-  if (w.rank_v > 0)
-    alloc(v_gate, "tune tape v gate");
-  alloc(wkv_y, "tune tape wkv y");
-  alloc(att_group_norm, "tune tape att group norm");
-  alloc(att_gate, "tune tape att gate");
-  alloc(x_after_att, "tune tape x after att");
-  alloc(ln2, "tune tape ln2");
-  ffn_hid.resize(static_cast<std::size_t>(time) * w.ffn, "tune tape ffn hid");
+  allocate_core_activations(*this, time, w, "tune tape");
   if (replay) {
     alloc(xr, "tune tape xr");
     alloc(xk, "tune tape xk");
     alloc(xv, "tune tape xv");
     alloc(att_post, "tune tape att_post");
     alloc(ffn_mixed, "tune tape ffn_mixed");
-    if (own_wkv_tape_elems > 0) {
-      owned_wkv_tape.resize(own_wkv_tape_elems, "tune selective WKV tape");
-      view.wkv = {owned_wkv_tape.p, owned_wkv_tape.n};
-      view.wkv_replay_initial = nullptr;
-      view.wkv_replay_final = nullptr;
-      nora_att_shift.resize(size_t(lanes) * w.channels,
-                            "NoRA incoming attention shift");
-      nora_ffn_shift.resize(size_t(lanes) * w.channels,
-                            "NoRA incoming FFN shift");
-      view.nora_att_shift = nora_att_shift.p;
-      view.nora_ffn_shift = nora_ffn_shift.p;
-    } else if (shared_final) {
+    if (shared_final) {
       wkv_initial.resize(static_cast<std::size_t>(lanes) * w.heads * 64 * 64,
                          "tune WKV replay initial");
       view.wkv_replay_initial = wkv_initial.p;
@@ -61,12 +66,11 @@ void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
                             "NoRA incoming FFN shift");
       view.nora_att_shift = nora_att_shift.p;
       view.nora_ffn_shift = nora_ffn_shift.p;
-      view.wkv = {shared_tape, shared_tape_elems};
     } else {
       view.wkv_replay_initial = nullptr;
       view.wkv_replay_final = nullptr;
-      view.wkv = {shared_tape, shared_tape_elems};
     }
+    view.wkv = {shared_tape, shared_tape_elems};
   }
   view.batch = 1;
   view.time = time;
@@ -108,33 +112,7 @@ void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
 
 void OwnedTape::allocate_selective(int total_rows, const FrozenBlockWeights &w,
                                    std::size_t own_wkv_tape_elems) {
-  const std::size_t row = static_cast<std::size_t>(total_rows) * w.channels;
-  auto alloc = [row](DeviceBuffer<bf16> &buffer, const char *name) {
-    buffer.resize(row, name);
-  };
-  alloc(ln1, "selective tape ln1");
-  alloc(r, "selective tape r");
-  alloc(raw_w, "selective tape raw_w");
-  alloc(k, "selective tape k");
-  alloc(v_base, "selective tape v_base");
-  alloc(v, "selective tape v");
-  alloc(alpha, "selective tape alpha");
-  alloc(neg_kk, "selective tape neg_kk");
-  alloc(wkv_k, "selective tape wkv_k");
-  alloc(kka, "selective tape kka");
-  w1_tanh.resize(static_cast<std::size_t>(total_rows) * w.rank_w,
-                 "selective tape w1 tanh");
-  g1_sigmoid.resize(static_cast<std::size_t>(total_rows) * w.rank_g,
-                    "selective tape g1 sigmoid");
-  if (w.rank_v > 0)
-    alloc(v_gate, "selective tape v gate");
-  alloc(wkv_y, "selective tape wkv y");
-  alloc(att_group_norm, "selective tape att group norm");
-  alloc(att_gate, "selective tape att gate");
-  alloc(x_after_att, "selective tape x after att");
-  alloc(ln2, "selective tape ln2");
-  ffn_hid.resize(static_cast<std::size_t>(total_rows) * w.ffn,
-                 "selective tape ffn hid");
+  allocate_core_activations(*this, total_rows, w, "selective tape");
   for (int i = 0; i < rwkv_bf16_miss::TargetCount; ++i) {
     if (w.miss[i].d && w.miss[i].rank > 0) {
       miss_reduced[i].resize(static_cast<std::size_t>(total_rows) *

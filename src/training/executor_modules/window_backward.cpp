@@ -47,13 +47,7 @@ Executor::Impl::plan_windows(const FrozenModelView &m,
   size_t cap_s1 = stride1_row_capacity();
   int x_stride = (L <= 1 || total_rows <= cap_s1) ? 1 : 2;
   if (x_stride == 2 && !aux_allocated && L > 1) {
-    win_chunk_cap = 0;
-    win_lane_cap = 0;
-    win_dout_cap = 0;
-    win_slot_rows = 0;
-    x_window = DeviceBuffer<bf16>{};
-    d_out_window = DeviceBuffer<bf16>{};
-    win_doc_start = DeviceBuffer<uint8_t>{};
+    reset_window_pool();
     ensure_aux_tape();
     ensure_window_pool(steps, total_rows, total_lanes);
     cap_s1 = stride1_row_capacity();
