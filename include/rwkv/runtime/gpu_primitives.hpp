@@ -42,6 +42,23 @@ __device__ __forceinline__ T ldg_ro(const T* p) {
 #endif
 }
 
+template <class T>
+__device__ __forceinline__ T ld_streaming(const T* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return *p;
+#else
+  return __ldcs(p);
+#endif
+}
+
+__device__ __forceinline__ void atomic_add_h2(__half2* addr, __half2 val) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  unsafeAtomicAdd(addr, val);
+#else
+  atomicAdd(addr, val);
+#endif
+}
+
 __device__ __forceinline__ float shfl_down(float v, int offset, int width = kWaveSize) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   return __shfl_down(v, offset, width);

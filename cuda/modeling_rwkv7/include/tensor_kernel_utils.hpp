@@ -17,7 +17,9 @@ using rwkv_gpu::is_aligned16;
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 using rwkv_gpu::block_sum_t;
-using rwkv_gpu::warp_sum;
+__device__ __forceinline__ float warp_sum(float v) {
+  return rwkv_gpu::warp_sum32(v);
+}
 #endif
 
 // Turing permits 1024 resident threads per SM; scope the smaller occupancy

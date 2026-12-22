@@ -24,15 +24,15 @@ using rwkv_gpu::warp_sum;
 
 __device__ float block_reduce(float value, float *scratch, bool maximum) {
   __syncthreads();
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & (rwkv_gpu::kWaveSize - 1);
+  const int wave = threadIdx.x / rwkv_gpu::kWaveSize;
+  const int nwaves = blockDim.x / rwkv_gpu::kWaveSize;
   value = maximum ? warp_max(value) : warp_sum(value);
   if (lane == 0)
-    scratch[warp] = value;
+    scratch[wave] = value;
   __syncthreads();
-  value = threadIdx.x < (blockDim.x >> 5) ? scratch[lane]
-                                          : (maximum ? -FLT_MAX : 0.0f);
-  if (warp == 0)
+  value = threadIdx.x < nwaves ? scratch[lane] : (maximum ? -FLT_MAX : 0.0f);
+  if (wave == 0)
     value = maximum ? warp_max(value) : warp_sum(value);
   if (threadIdx.x == 0)
     scratch[0] = value;
