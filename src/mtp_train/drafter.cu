@@ -319,7 +319,7 @@ struct Drafter::Impl {
   Pool<bf16> act, inputs;
   Pool<float> adj;
   DeviceBuffer<bf16> teacher, draft, dy;
-  DeviceBuffer<float> loss;
+  DeviceBuffer<float> loss, attn_scratch;
   DeviceBuffer<PackedRow> packed_rows;
   const PackedRow *layout = nullptr;
   std::vector<std::function<void()>> tape;
@@ -432,8 +432,12 @@ struct Drafter::Impl {
     auto g = linear(z, "attn.g"), y = tensor(H * D);
     float *probs = adj.take(m * H * Window);
     attend(false, m, d, branch, q, g, y, probs, layout);
-    tape.emplace_back(
-        [=] { attend(true, m, d, branch, q, g, y, probs, layout); });
+    tape.emplace_back([this, m, d, branch, q, g, y, probs, cur_layout = layout] {
+      const size_t need = attend_backward_scratch_elements(m);
+      if (attn_scratch.n < need)
+        attn_scratch.resize(need, "MTP attention backward scratch");
+      attend(true, m, d, branch, q, g, y, probs, cur_layout, attn_scratch.p);
+    });
     auto r = residual(x, linear(y, "attn.o"));
     auto b = norm(r, "blk.ln2"), w = params["blk.ffn.x_k"], mixed = tensor(C);
     mix_forward<<<grid(n), T>>>(n, b, prev, w, mixed, layout);

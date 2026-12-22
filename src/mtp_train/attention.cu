@@ -1,6 +1,7 @@
 #include "mtp.hpp"
 #include "rwkv/runtime/gpu_primitives.hpp"
 #include <cmath>
+#include <stdexcept>
 
 namespace mtp_train {
 namespace {
@@ -8,90 +9,184 @@ constexpr int Threads = 128;
 
 // Depth d at anchor t sees depth 0 through t, then the d temporary
 // keys belonging to t. No draft can read a different anchor's future.
-__device__ int offset(int anchor, int pos, int h) {
-  return (min(anchor, pos) * KV + h / Group) * D;
+__device__ __forceinline__ size_t offset(int anchor, int pos, int h) {
+  return (static_cast<size_t>(min(anchor, pos)) * KV + h / Group) * D;
 }
 
-template <bool Backward>
-__global__ void sliding_attention(int depth, Branch branch, Tensor q,
-                                  Tensor gate, Tensor y, float *probs,
-                                  const PackedRow *layout) {
+__global__ void sliding_attention_forward(int depth, Branch branch, Tensor q,
+                                          Tensor gate, Tensor y, float *probs,
+                                          const PackedRow *layout) {
   const int t = blockIdx.x / H, h = blockIdx.x % H;
-  const int c = threadIdx.x, lane = c % 32, warp = c / 32;
+  const int c = threadIdx.x, lane = c & 31, warp = c >> 5;
   const int begin = max(layout ? layout[t].begin : 0, t + depth + 1 - Window);
   const int len = t + depth + 1 - begin;
-  const int base = blockIdx.x * D;
-  probs += blockIdx.x * Window;
-  __shared__ float score[Window], dy[D];
+  const size_t base = static_cast<size_t>(blockIdx.x) * D;
+  probs += static_cast<size_t>(blockIdx.x) * Window;
+  __shared__ float score[Window];
   const float sigmoid = 1.f / (1.f + expf(-to_float(gate.x[base + c])));
-  if constexpr (Backward) {
-    dy[c] = y.g[base + c] * sigmoid;
-    __syncthreads();
-  }
-  // One warp per visible dot product. In backward score holds dP.
+  // One warp per visible dot product.
   for (int i = warp; i < len; i += Threads / 32) {
-    int pos = begin + i, d = max(0, pos - t);
-    auto src = Backward ? branch.value[d].x : branch.key[d].x;
-    int j = offset(t, pos, h);
-    float dot = 0;
+    const int pos = begin + i, d = max(0, pos - t);
+    const bf16 *src = branch.key[d].x;
+    const size_t j = offset(t, pos, h);
+    float dot = 0.f;
 #pragma unroll
     for (int k = lane; k < D; k += 32)
-      dot +=
-          to_float(src[j + k]) * (Backward ? dy[k] : to_float(q.x[base + k]));
+      dot += to_float(src[j + k]) * to_float(q.x[base + k]);
     dot = rwkv_gpu::warp_sum32_bcast(dot);
     if (!lane)
       score[i] = dot;
   }
   __syncthreads();
-  if constexpr (!Backward) {
-    float mx = -INFINITY;
-    for (int i = c; i < len; i += Threads)
-      mx = fmaxf(mx, score[i]);
-    mx = rwkv_gpu::block_max_t<Threads, 0>(mx);
-    float den = 0;
-    for (int i = c; i < len; i += Threads) {
-      score[i] = expf((score[i] - mx) * rsqrtf(float(D)));
-      den += score[i];
-    }
-    const float inv_den = 1.f / rwkv_gpu::block_sum_t<Threads, 1>(den);
-    for (int i = c; i < len; i += Threads)
-      probs[i] = score[i] * inv_den;
-  } else {
-    float dot = 0;
-    for (int i = c; i < len; i += Threads)
-      dot += probs[i] * score[i];
-    dot = rwkv_gpu::block_sum_t<Threads, 0>(dot);
-    for (int i = c; i < len; i += Threads)
-      score[i] = probs[i] * (score[i] - dot) * rsqrtf(float(D));
+  float mx = -INFINITY;
+  for (int i = c; i < len; i += Threads)
+    mx = fmaxf(mx, score[i]);
+  mx = rwkv_gpu::block_max_t<Threads, 0>(mx);
+  float den = 0.f;
+  for (int i = c; i < len; i += Threads) {
+    score[i] = expf((score[i] - mx) * rsqrtf(float(D)));
+    den += score[i];
+  }
+  const float inv_den = 1.f / rwkv_gpu::block_sum_t<Threads, 1>(den);
+  for (int i = c; i < len; i += Threads)
+    probs[i] = score[i] * inv_den;
+  __syncthreads();
+  float out = 0.f;
+  for (int i = 0; i < len; ++i) {
+    const int pos = begin + i, d = max(0, pos - t);
+    out += probs[i] * to_float(branch.value[d].x[offset(t, pos, h) + c]);
+  }
+  y.x[base + c] = to_bf16(out * sigmoid);
+}
+
+// Pass 1 (per query head/anchor): computes dQ, dGate, scaled dY, and dScore
+// with zero global atomics.
+__global__ void sliding_attention_backward_q(int depth, Branch branch, Tensor q,
+                                             Tensor gate, Tensor y,
+                                             const float *__restrict__ probs,
+                                             const PackedRow *layout,
+                                             float *__restrict__ dscore,
+                                             float *__restrict__ dy_scaled) {
+  const int t = blockIdx.x / H, h = blockIdx.x % H;
+  const int c = threadIdx.x, lane = c & 31, warp = c >> 5;
+  const int begin = max(layout ? layout[t].begin : 0, t + depth + 1 - Window);
+  const int len = t + depth + 1 - begin;
+  const size_t base = static_cast<size_t>(blockIdx.x) * D;
+  const float *probs_row = probs + static_cast<size_t>(blockIdx.x) * Window;
+  float *dscore_row = dscore + static_cast<size_t>(blockIdx.x) * Window;
+  __shared__ float score[Window], dy[D];
+  const float sigmoid = 1.f / (1.f + expf(-to_float(gate.x[base + c])));
+  const float dy_c = y.g[base + c] * sigmoid;
+  dy[c] = dy_c;
+  dy_scaled[base + c] = dy_c;
+  __syncthreads();
+  // One warp per visible dot product: score holds dP.
+  for (int i = warp; i < len; i += Threads / 32) {
+    const int pos = begin + i, d = max(0, pos - t);
+    const bf16 *src = branch.value[d].x;
+    const size_t j = offset(t, pos, h);
+    float dot = 0.f;
+#pragma unroll
+    for (int k = lane; k < D; k += 32)
+      dot += to_float(src[j + k]) * dy[k];
+    dot = rwkv_gpu::warp_sum32_bcast(dot);
+    if (!lane)
+      score[i] = dot;
   }
   __syncthreads();
-  float out = 0;
-  [[maybe_unused]] float dq = 0;
-  for (int i = 0; i < len; i++) {
-    int pos = begin + i, d = max(0, pos - t), j = offset(t, pos, h) + c;
-    float p = probs[i];
-    out += p * to_float(branch.value[d].x[j]);
-    if constexpr (Backward) {
-      dq += score[i] * to_float(branch.key[d].x[j]);
-      atomicAdd(branch.key[d].g + j, score[i] * to_float(q.x[base + c]));
-      atomicAdd(branch.value[d].g + j, p * dy[c]);
+  float dot = 0.f;
+  for (int i = c; i < len; i += Threads)
+    dot += probs_row[i] * score[i];
+  dot = rwkv_gpu::block_sum_t<Threads, 0>(dot);
+  const float inv_sqrt_d = rsqrtf(float(D));
+  for (int i = c; i < len; i += Threads) {
+    const float ds = probs_row[i] * (score[i] - dot) * inv_sqrt_d;
+    score[i] = ds;
+    dscore_row[i] = ds;
+  }
+  __syncthreads();
+  float out = 0.f, dq = 0.f;
+  for (int i = 0; i < len; ++i) {
+    const int pos = begin + i, d = max(0, pos - t);
+    const size_t j = offset(t, pos, h) + c;
+    out += probs_row[i] * to_float(branch.value[d].x[j]);
+    dq += score[i] * to_float(branch.key[d].x[j]);
+  }
+  q.g[base + c] += dq;
+  gate.g[base + c] += out * dy_c * (1.f - sigmoid);
+}
+
+// Pass 2 (per KV position/head): gathers dK and dV across all attending
+// anchors and GQA query heads into registers, eliminating all atomicAdds and
+// guaranteeing deterministic accumulation order.
+__global__ void sliding_attention_backward_kv(int rows, int depth, Branch branch,
+                                              Tensor q,
+                                              const float *__restrict__ probs,
+                                              const float *__restrict__ dscore,
+                                              const float *__restrict__ dy_scaled,
+                                              const PackedRow *layout) {
+  const int pos = blockIdx.x / KV, kvh = blockIdx.x % KV;
+  const int c = threadIdx.x;
+  const int doc_begin = layout ? layout[pos].begin : 0;
+  const int t_end = min(rows, pos + Window - depth);
+  float dk0 = 0.f, dv0 = 0.f;
+  for (int t = pos; t < t_end; ++t) {
+    if (layout && layout[t].begin != doc_begin)
+      break;
+    const int begin_t = max(doc_begin, t + depth + 1 - Window);
+    const int i = pos - begin_t;
+#pragma unroll
+    for (int g = 0; g < Group; ++g) {
+      const size_t q_block = static_cast<size_t>(t) * H + kvh * Group + g;
+      const size_t prob_idx = q_block * Window + i;
+      const size_t q_off = q_block * D + c;
+      dk0 += dscore[prob_idx] * to_float(q.x[q_off]);
+      dv0 += probs[prob_idx] * dy_scaled[q_off];
     }
   }
-  if constexpr (Backward) {
-    q.g[base + c] += dq;
-    gate.g[base + c] += out * dy[c] * (1.f - sigmoid);
-  } else
-    y.x[base + c] = to_bf16(out * sigmoid);
+  const size_t kv_off = (static_cast<size_t>(pos) * KV + kvh) * D + c;
+  branch.key[0].g[kv_off] += dk0;
+  branch.value[0].g[kv_off] += dv0;
+
+  if (depth > 0) {
+    const int begin_pos = max(doc_begin, pos + depth + 1 - Window);
+    for (int d = 1; d <= depth; ++d) {
+      const int i = (pos + d) - begin_pos;
+      float dkd = 0.f, dvd = 0.f;
+#pragma unroll
+      for (int g = 0; g < Group; ++g) {
+        const size_t q_block = static_cast<size_t>(pos) * H + kvh * Group + g;
+        const size_t prob_idx = q_block * Window + i;
+        const size_t q_off = q_block * D + c;
+        dkd += dscore[prob_idx] * to_float(q.x[q_off]);
+        dvd += probs[prob_idx] * dy_scaled[q_off];
+      }
+      branch.key[d].g[kv_off] += dkd;
+      branch.value[d].g[kv_off] += dvd;
+    }
+  }
 }
 } // namespace
 
 void attend(bool backward, int rows, int depth, Branch branch, Tensor query,
-            Tensor gate, Tensor output, float *probs, const PackedRow *layout) {
-  if (backward)
-    sliding_attention<true>
-        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs, layout);
-  else
-    sliding_attention<false>
-        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs, layout);
+            Tensor gate, Tensor output, float *probs, const PackedRow *layout,
+            float *backward_scratch) {
+  if (rows <= 0)
+    return;
+  if (backward) {
+    if (!backward_scratch)
+      throw std::invalid_argument(
+          "MTP attention backward requires scratch buffer");
+    float *dscore = backward_scratch;
+    float *dy_scaled =
+        backward_scratch + static_cast<size_t>(rows) * H * Window;
+    sliding_attention_backward_q<<<rows * H, Threads>>>(
+        depth, branch, query, gate, output, probs, layout, dscore, dy_scaled);
+    sliding_attention_backward_kv<<<rows * KV, Threads>>>(
+        rows, depth, branch, query, probs, dscore, dy_scaled, layout);
+  } else {
+    sliding_attention_forward<<<rows * H, Threads>>>(
+        depth, branch, query, gate, output, probs, layout);
+  }
 }
 } // namespace mtp_train
