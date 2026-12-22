@@ -34,6 +34,7 @@ struct ModelBackend::Impl {
   hipStream_t copy_stream = nullptr;
   hipEvent_t copy_ready = nullptr;
   rwkv7_fast_v4::DeviceBuffer<unsigned char> copy_descriptors;
+  modeling::PinnedHostBuffer copy_descriptors_host;
   std::mutex state_stream_mutex;
   hipStream_t state_stream = nullptr;
   // Last member: destroyed first, joining the hash before its inputs go.

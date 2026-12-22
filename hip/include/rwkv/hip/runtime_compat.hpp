@@ -26,6 +26,7 @@ using cudaStream_t = hipStream_t;
 using cudaEvent_t = hipEvent_t;
 #define cudaHostAlloc hipHostMalloc
 #define cudaHostAllocDefault hipHostMallocDefault
+#define cudaHostAllocPortable hipHostMallocPortable
 #define cudaFreeHost hipHostFree
 #define cudaEventCreate hipEventCreate
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
@@ -48,6 +49,7 @@ constexpr auto cudaStreamCaptureStatusNone = hipStreamCaptureStatusNone;
 #define cudaGraphExecDestroy hipGraphExecDestroy
 constexpr auto cudaSuccess = hipSuccess;
 constexpr auto cudaErrorMemoryAllocation = hipErrorOutOfMemory;
+using cudaMemcpyKind = hipMemcpyKind;
 constexpr auto cudaMemcpyHostToDevice = hipMemcpyHostToDevice;
 constexpr auto cudaMemcpyDeviceToHost = hipMemcpyDeviceToHost;
 constexpr auto cudaMemcpyDeviceToDevice = hipMemcpyDeviceToDevice;

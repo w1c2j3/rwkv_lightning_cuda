@@ -2,6 +2,7 @@
 
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -49,7 +50,23 @@ __device__ __forceinline__ float shfl_down(float v, int offset, int width = kWav
 #endif
 }
 
+__device__ __forceinline__ int shfl_down(int v, int offset, int width = kWaveSize) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return __shfl_down(v, offset, width);
+#else
+  return __shfl_down_sync(0xffffffffu, v, offset, width);
+#endif
+}
+
 __device__ __forceinline__ float shfl_xor(float v, int mask, int width = kWaveSize) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return __shfl_xor(v, mask, width);
+#else
+  return __shfl_xor_sync(0xffffffffu, v, mask, width);
+#endif
+}
+
+__device__ __forceinline__ int shfl_xor(int v, int mask, int width = kWaveSize) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   return __shfl_xor(v, mask, width);
 #else
@@ -143,6 +160,15 @@ __device__ __forceinline__ float warp_max_bcast(float v) {
   return v;
 }
 
+// 32-lane sub-warp max broadcast to all 32 lanes.
+__device__ __forceinline__ float warp_max32_bcast(float v) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    v = fmaxf(v, shfl_xor(v, mask, 32));
+  }
+  return v;
+}
+
 // 32-lane ballot compatible with both Wave32 and Wave64 hardware.
 __device__ __forceinline__ unsigned ballot32(bool predicate) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -228,6 +254,37 @@ __device__ __forceinline__ float block_sum_t(float x) {
     if (wave == 0) {
       float v = (lane < kNumWaves) ? partial[lane] : 0.0f;
       v = warp_sum(v);
+      if (lane == 0) {
+        partial[0] = v;
+      }
+    }
+    __syncthreads();
+    return partial[0];
+  }
+}
+
+// 2-barrier CTA FP32 max reduction broadcast to all threads.
+template <int Threads, int Slot = 0>
+__device__ __forceinline__ float block_max_t(float x) {
+  static_assert(Threads >= 32 && (Threads % 32) == 0 && Threads <= 1024,
+                "block_max_t requires warp-multiple Threads in [32, 1024]");
+  if constexpr (Threads == 32) {
+    return warp_max32_bcast(x);
+  } else if constexpr (Threads <= kWaveSize) {
+    return warp_max_bcast(x);
+  } else {
+    constexpr int kNumWaves = Threads / kWaveSize;
+    __shared__ float partial[kNumWaves];
+    const int lane = threadIdx.x & (kWaveSize - 1);
+    const int wave = threadIdx.x / kWaveSize;
+    x = warp_max(x);
+    if (lane == 0) {
+      partial[wave] = x;
+    }
+    __syncthreads();
+    if (wave == 0) {
+      float v = (lane < kNumWaves) ? partial[lane] : -INFINITY;
+      v = warp_max(v);
       if (lane == 0) {
         partial[0] = v;
       }

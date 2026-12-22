@@ -1,6 +1,7 @@
 #pragma once
 
 #include "weights.hpp"
+#include "rwkv/runtime/pinned_host_buffer.hpp"
 #include "rwkv/runtime/rwkv_miss.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 #include <cstdint>
@@ -100,32 +101,9 @@ struct DecodeGraphKeyHash {
   }
 };
 
-// The embedding rows are staged here so an asynchronous decode can return
-// while the H2D copy is still in flight. The caller must finish the workspace
-// (sync_backend_workspace / sync_decode) before the next async decode reuses it.
-struct PinnedHostBuffer {
-  std::uint8_t* p = nullptr;
-  std::size_t n = 0;
-
-  PinnedHostBuffer() = default;
-  PinnedHostBuffer(const PinnedHostBuffer&) = delete;
-  PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
-  ~PinnedHostBuffer() { release(); }
-
-  void release() {
-    if (p) rwkv_gpu::check_cleanup(hipHostFree(p), "free backend host buffer");
-    p = nullptr;
-    n = 0;
-  }
-
-  void resize(std::size_t bytes) {
-    if (bytes <= n) return;
-    release();
-    check_hip(hipHostMalloc(reinterpret_cast<void**>(&p), bytes), "alloc backend host buffer");
-    n = bytes;
-  }
-};
-
+// ForwardWorkspace owns pinned staging buffers (PinnedHostBuffer from
+// rwkv/runtime/pinned_host_buffer.hpp) so async decode can return while H2D
+// copies are still in flight.
 struct ForwardWorkspace {
   HalfArena arena;
   HalfArena varlen_arena;
