@@ -163,7 +163,7 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     state[j] = load_state_kv(state_ptr, i, j);
   }
 
-  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2], bvec_dummy[CLONE_N / 2];
+  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2];
 #pragma unroll
   for (int tt = 0; tt < T; tt++) {
     int64_t t = (static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N;
@@ -171,9 +171,9 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
     cp_commit(RWKV_ASYNC_PIPE_PASS);
     cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    // A predicated-off cp.async zero-fills its destination. Warp 1 must use a
-    // disjoint target or it races warp 0's real bvec copy.
-    cp_async<4>((i < 32 ? bvec : bvec_dummy) + lane, (half2*)(b_ptr + t) + lane, i < 32 RWKV_ASYNC_PIPE_TAIL_PASS);
+    if (i < 32) {
+      cp_async<4>(bvec + lane, (half2*)(b_ptr + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
+    }
     cp_commit(RWKV_ASYNC_PIPE_PASS);
 
     half vv = v_ptr[t + i];
@@ -1430,150 +1430,7 @@ bool use_chunk_dplr(int B, int T, int H) {
   return T >= 64 && T * 100 >= padded_T * 94;
 }
 
-}  // namespace
-
-bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H) {
-  return use_chunk_dplr(B, T, H);
-}
-
-void rwkv7_wkv_fp16_seq_launch(
-    cudaStream_t stream,
-    int B,
-    int T,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (T == 1) {
-    rwkv7_wkv_fp16_one_launch(stream, B, C, H, state, r, w, k, v, a, b, y, elapsed_t);
-    return;
-  }
-  if (use_chunk_dplr(B, T, H)) {
-    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
-        T, C, H, state, r, w, nullptr, k, v, a, b, y);
-  } else {
-    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        T,
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t);
-
-void rwkv7_wkv_fp16_seq_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int T,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (T == 1) {
-    rwkv7_wkv_fp16_one_w0_launch(stream, B, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-    return;
-  }
-  if (use_chunk_dplr(B, T, H)) {
-    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
-        T, C, H, state, r, w, w0, k, v, a, b, y);
-  } else {
-    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (B <= 2) {
-    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
-        B,
-        1,
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  } else {
-    wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (B <= 2) {
-    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
-        B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  } else {
-    wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_w0_indexed_launch(
+void wkv_fp16_one_impl(
     cudaStream_t stream,
     int B,
     int C,
@@ -1590,7 +1447,8 @@ void rwkv7_wkv_fp16_one_w0_indexed_launch(
     half* y,
     const int* elapsed_t) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid indexed WKV dimensions or grid size");
+    throw std::invalid_argument(slot_indices ? "invalid indexed WKV dimensions or grid size"
+                                             : "invalid WKV dimensions or grid size");
   if (B <= 2) {
     wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
@@ -1598,6 +1456,78 @@ void rwkv7_wkv_fp16_one_w0_indexed_launch(
     wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
         C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
   }
+}
+
+void wkv_fp16_seq_impl(
+    cudaStream_t stream,
+    int B,
+    int T,
+    int C,
+    int H,
+    half* state,
+    const half* r,
+    const half* w,
+    const half* w0,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y,
+    const int* elapsed_t) {
+  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
+    throw std::invalid_argument("invalid WKV dimensions or grid size");
+  if (T == 1) {
+    wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, w0, k, v, a, b, y, elapsed_t);
+    return;
+  }
+  if (use_chunk_dplr(B, T, H)) {
+    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y);
+  } else {
+    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
+  }
+}
+
+}  // namespace
+
+bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H) {
+  return use_chunk_dplr(B, T, H);
+}
+
+void rwkv7_wkv_fp16_seq_launch(
+    cudaStream_t stream, int B, int T, int C, int H, half* state,
+    const half* r, const half* w, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_seq_impl(stream, B, T, C, H, state, r, w, nullptr, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_seq_w0_launch(
+    cudaStream_t stream, int B, int T, int C, int H, half* state,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_seq_impl(stream, B, T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_launch(
+    cudaStream_t stream, int B, int C, int H, half* state,
+    const half* r, const half* w, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, nullptr, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_w0_launch(
+    cudaStream_t stream, int B, int C, int H, half* state,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, w0, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_w0_indexed_launch(
+    cudaStream_t stream, int B, int C, int H, half* state, const int32_t* slot_indices,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, slot_indices, r, w, w0, k, v, a, b, y, elapsed_t);
 }
 
 void rwkv7_wkv_fp16_varlen_w0_launch(
