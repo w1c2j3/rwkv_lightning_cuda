@@ -449,9 +449,9 @@ PrefillCapacity ModelBackend::query_prefill_capacity(int prefill_chunk_size) con
   const std::size_t decode_row_arena_bytes =
       arena_bytes_per_token + arena_bytes_per_output_row;
   const std::size_t logits_bytes = vocab * sizeof(float);
-  // SamplerPenaltyState: penalties + probs (float[B*V] each) + outputs (int[B]) + RNG states.
+  // SamplerPenaltyState: penalties + probs (float[B*V] each) + presence (uint8[B*V]) + outputs (int[B]) + RNG states.
   const std::size_t sampler_bytes_per_row =
-      2 * vocab * sizeof(float) + sizeof(int) + 64;
+      2 * vocab * sizeof(float) + vocab * sizeof(std::uint8_t) + sizeof(int) + 64;
 
   constexpr std::size_t kMinimumReserveBytes = static_cast<std::size_t>(512) << 20;
   constexpr std::size_t kCublasLtWorkspaceBytes = static_cast<std::size_t>(128) << 20;

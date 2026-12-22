@@ -268,6 +268,7 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
     const int V,
     const float *__restrict__ logits,
           float *__restrict__ penalties,
+          std::uint8_t *__restrict__ presence,
           int   *__restrict__ outputs,
           RAND  *__restrict__ states,
           float *__restrict__ probs,
@@ -308,6 +309,9 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
     logits  += (static_cast<int64_t>(slot) * T + (T - 1)) * V;
     if constexpr (HasPenalties) {
         penalties += static_cast<int64_t>(slot) * V;
+        if (presence != nullptr) {
+            presence += static_cast<int64_t>(slot) * V;
+        }
     }
     outputs += b;
     states  += slot;
@@ -339,9 +343,14 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
                     }
                 } else {
                     p4 = ((float4*)penalties)[i];
+                    const uchar4 m4 = (presence != nullptr)
+                        ? reinterpret_cast<const uchar4*>(presence)[i]
+                        : make_uchar4(0, 0, 0, 0);
+                    const std::uint8_t* m = reinterpret_cast<const std::uint8_t*>(&m4);
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const float fl = sf((sf(((float*)&l4)[j]) - ((float*)&p4)[j]) * log2_inv_temp);
+                        const float pres = m[j] ? presence_penalty : 0.0f;
+                        const float fl = sf((sf(((float*)&l4)[j]) - ((float*)&p4)[j] - pres) * log2_inv_temp);
                         const int idx = i * 4 + j;
                         if (fl > best_val || (fl == best_val && idx < best_idx)) {
                             best_val = fl;
@@ -355,16 +364,32 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
             if constexpr (HasPenalties) {
                 if (!skip_penalties) {
                     const int winner = best_idx;
-                    for (int i = t; i < V4; i += d) {
-                        p4 = ((float4*)penalties)[i];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            float& p = ((float*)&p4)[j];
-                            const int idp = i * 4 + j;
-                            p = fmaf(p, penalty_decay,
-                                     (winner != idp) ? 0.0f : (p == 0.0f ? presence_penalty : repetition_penalty));
+                    if (presence != nullptr) {
+                        for (int i = t; i < V4; i += d) {
+                            p4 = ((float4*)penalties)[i];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                float& p = ((float*)&p4)[j];
+                                const int idp = i * 4 + j;
+                                p = fmaf(p, penalty_decay, (winner == idp) ? repetition_penalty : 0.0f);
+                            }
+                            ((float4*)penalties)[i] = p4;
                         }
-                        ((float4*)penalties)[i] = p4;
+                        if (t == 0) presence[winner] = 1;
+                    } else {
+                        for (int i = t; i < V4; i += d) {
+                            p4 = ((float4*)penalties)[i];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                float& p = ((float*)&p4)[j];
+                                const int idp = i * 4 + j;
+                                p = fmaf(p, penalty_decay,
+                                         (winner != idp) ? 0.0f
+                                                         : (p == 0.0f ? (presence_penalty + repetition_penalty)
+                                                                      : repetition_penalty));
+                            }
+                            ((float4*)penalties)[i] = p4;
+                        }
                     }
                 }
             }
@@ -390,11 +415,16 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
             }
         } else {
             p4 = ((float4*)penalties)[i];
+            const uchar4 m4 = (presence != nullptr)
+                ? reinterpret_cast<const uchar4*>(presence)[i]
+                : make_uchar4(0, 0, 0, 0);
+            const std::uint8_t* m = reinterpret_cast<const std::uint8_t*>(&m4);
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float& fl = ((float*)&l4)[j];
-                float& fp = ((float*)&p4)[j];
-                fl = sf((sf(fl) - fp) * log2_inv_temp);
+                const float fp = ((float*)&p4)[j];
+                const float pres = m[j] ? presence_penalty : 0.0f;
+                fl = sf((sf(fl) - fp - pres) * log2_inv_temp);
                 maxu = max(maxu, fl);
             }
         }
@@ -687,19 +717,35 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_kernel(
     idn = out_id;
     if (t == 0) *outputs = idn;
 
-    // 7. Update penalties
+    // 7. Update penalties (Albatross semantics: decaying frequency + non-decaying binary presence)
     if constexpr (HasPenalties) {
         if (!skip_penalties) {
-            for (int i = t; i < V4; i += d) {
-                p4 = ((float4*)penalties)[i];
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    float& p = ((float*)&p4)[j];
-                    const int idp = i * 4 + j;
-                    p = fmaf(p, penalty_decay,
-                             (idn != idp) ? 0.0f : (p == 0.0f ? presence_penalty : repetition_penalty));
+            if (presence != nullptr) {
+                for (int i = t; i < V4; i += d) {
+                    p4 = ((float4*)penalties)[i];
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        float& p = ((float*)&p4)[j];
+                        const int idp = i * 4 + j;
+                        p = fmaf(p, penalty_decay, (idn == idp) ? repetition_penalty : 0.0f);
+                    }
+                    ((float4*)penalties)[i] = p4;
                 }
-                ((float4*)penalties)[i] = p4;
+                if (t == 0) presence[idn] = 1;
+            } else {
+                for (int i = t; i < V4; i += d) {
+                    p4 = ((float4*)penalties)[i];
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        float& p = ((float*)&p4)[j];
+                        const int idp = i * 4 + j;
+                        p = fmaf(p, penalty_decay,
+                                 (idn != idp) ? 0.0f
+                                              : (p == 0.0f ? (presence_penalty + repetition_penalty)
+                                                           : repetition_penalty));
+                    }
+                    ((float4*)penalties)[i] = p4;
+                }
             }
         }
     }
@@ -711,7 +757,7 @@ void validate_and_normalize_sampling_args(
     int batch_size,
     int time_steps,
     int vocab_size,
-    double temperature,
+    double& temperature,
     int& top_k,
     double& top_p
 ) {
@@ -725,10 +771,16 @@ void validate_and_normalize_sampling_args(
             "B and T must be positive, got B=" + std::to_string(batch_size) +
             ", T=" + std::to_string(time_steps) + " !\n");
     }
-    if (!(temperature >= 0.001 && temperature <= 1000)) {
+    if (!(temperature == 0.0 || (temperature >= 0.001 && temperature <= 1000.0))) {
         throw std::invalid_argument(
             "Temperature outside range, got " + std::to_string(temperature) +
-            ", expect [0.001, 1000]!\n");
+            ", expect 0 or [0.001, 1000]!\n");
+    }
+    if (temperature == 0.0) {
+        temperature = 1.0;
+        top_k = 1;
+        top_p = 1.0;
+        return;
     }
     if (top_k <= 0 || top_k > vocab_size) top_k = vocab_size;
     if (top_p < 0 || top_p > 1) top_p = 1;
@@ -757,7 +809,8 @@ cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
     double temperature,
     int top_k,
     double top_p,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::uint8_t* presence
 ) {
     validate_and_normalize_sampling_args(batch_size, time_steps, vocab_size, temperature, top_k, top_p);
     batch_sampling_kernel<true, true><<<batch_size, BLOCKDIM_X_SAMPLE, 0, stream>>>(
@@ -766,6 +819,7 @@ cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
         vocab_size,
         logits,
         penalties,
+        presence,
         outputs,
         reinterpret_cast<RAND*>(states),
         probs,
@@ -782,11 +836,12 @@ cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
 cudaError_t sample_rows_raw(
     const float* logits, float* penalties, int* outputs, void* states,
     float* probs, int batch_size, int vocab_size,
-    const RowSamplingOptions* options, cudaStream_t stream) {
+    const RowSamplingOptions* options, cudaStream_t stream,
+    std::uint8_t* presence) {
     if (batch_size <= 0 || vocab_size <= 0 || vocab_size % 4 || vocab_size > 1048576)
         throw std::invalid_argument("invalid row sampler shape");
     batch_sampling_kernel<true, true><<<batch_size, BLOCKDIM_X_SAMPLE, 0, stream>>>(
-        batch_size, 1, vocab_size, logits, penalties, outputs,
+        batch_size, 1, vocab_size, logits, penalties, presence, outputs,
         reinterpret_cast<RAND*>(states), probs, 0.0f, 0.0f, 1.0f, 1.0f, vocab_size, 1.0f, options);
     return cudaGetLastError();
 }
@@ -812,6 +867,7 @@ cudaError_t batch_sampling_temperature_topk_topp_raw(
             vocab_size,
             logits,
             nullptr,
+            nullptr,
             outputs,
             reinterpret_cast<RAND*>(states),
             probs,
@@ -826,6 +882,7 @@ cudaError_t batch_sampling_temperature_topk_topp_raw(
             time_steps,
             vocab_size,
             logits,
+            nullptr,
             nullptr,
             outputs,
             reinterpret_cast<RAND*>(states),

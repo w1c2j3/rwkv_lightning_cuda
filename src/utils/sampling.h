@@ -26,7 +26,8 @@ cudaError_t score_rows_raw(const float* logits, int* tokens, float* result,
 cudaError_t sample_rows_raw(
     const float* logits, float* penalties, int* outputs, void* states,
     float* probs, int batch_size, int vocab_size,
-    const RowSamplingOptions* options, cudaStream_t stream);
+    const RowSamplingOptions* options, cudaStream_t stream,
+    std::uint8_t* presence = nullptr);
 
 std::size_t rand_state_bytes(int batch_size);
 
@@ -37,8 +38,8 @@ cudaError_t setup_rand_raw(
     cudaStream_t stream);
 
 // logits is [B,T,V]; samples only the last time step. probs and penalties
-// each contain B*V floats, outputs B ints. Concurrent calls need separate
-// outputs, scratch, penalties and RNG states.
+// each contain B*V floats, outputs B ints. Optional presence contains B*V
+// binary flags (0/1) for non-decaying Albatross presence penalties.
 cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
     const float* logits,
     float* penalties,
@@ -54,7 +55,8 @@ cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
     double temperature,
     int top_k,
     double top_p,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    std::uint8_t* presence = nullptr);
 
 // logits is [B,T,V], probs is [B,V], outputs is [B].
 cudaError_t batch_sampling_temperature_topk_topp_raw(

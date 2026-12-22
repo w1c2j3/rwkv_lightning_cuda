@@ -53,10 +53,12 @@ SamplerPenaltyState make_sampler_penalties(int vocab_size, int batch_size) {
   state.batch_size = batch_size;
   state.vocab_size = vocab_size;
   state.penalties.resize(static_cast<std::size_t>(batch_size) * vocab_size, "alloc sampler penalties");
+  state.presence.resize(static_cast<std::size_t>(batch_size) * vocab_size, "alloc sampler presence");
   state.probs.resize(static_cast<std::size_t>(batch_size) * vocab_size, "alloc sampler probs");
   state.outputs.resize(batch_size, "alloc sampler outputs");
   state.rand_states.resize(rwkv_sampling::rand_state_bytes(batch_size), "alloc sampler rand states");
   state.penalties.zero("zero sampler penalties");
+  state.presence.zero("zero sampler presence");
 
   rwkv7_fast_v4::check_cuda(
       rwkv_sampling::setup_rand_raw(state.rand_states.p, make_sampler_seed(), batch_size, 0),
@@ -101,7 +103,8 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
             options.temperature,
             options.top_k,
             options.top_p,
-            0),
+            0,
+            penalties.presence.p),
         "launch sampler repetition kernel");
   } else {
     rwkv7_fast_v4::check_cuda(
@@ -170,16 +173,17 @@ std::vector<int> sample_rows_indexed(
     if (slot < 0 || slot >= slot_cap || static_cast<std::size_t>(slot) >= logits_rows_cap)
       throw std::invalid_argument("row sampler slot out of range");
     const auto& o = options[i];
-    if (!(o.temperature >= 0.001 && o.temperature <= 1000))
-      throw std::invalid_argument("temperature must be in [0.001, 1000]");
+    if (!(o.temperature == 0.0 || (o.temperature >= 0.001 && o.temperature <= 1000.0)))
+      throw std::invalid_argument("temperature must be 0 or in [0.001, 1000]");
+    double eff_temp = o.temperature;
     int k = o.top_k <= 0 || o.top_k > logits.vocab_size ? logits.vocab_size : o.top_k;
     double p = o.top_p < 0 || o.top_p > 1 ? 1 : o.top_p;
-    if (p == 0) { k = 1; p = 1; }
+    if (eff_temp == 0.0 || p == 0.0) { eff_temp = 1.0; k = 1; p = 1.0; }
     const int step = o.force_reasoning_token_offset + steps[i];
     const int skip_penalties = (o.alpha_presence == 0.0 && o.alpha_frequency == 0.0) ? 1 : 0;
     rwkv_sampling::RowSamplingOptions row_opt{
         float(o.alpha_presence), float(o.alpha_frequency), float(o.alpha_decay),
-        float(1.44269504088896340736 / o.temperature), k, float(p),
+        float(1.44269504088896340736 / eff_temp), k, float(p),
         o.force_reasoning && step >= 1 && step <= 2,
         slot, skip_penalties};
     if (o.scores) {
@@ -221,7 +225,8 @@ std::vector<int> sample_rows_indexed(
   rwkv7_fast_v4::check_cuda(rwkv_sampling::sample_rows_raw(logits.values.p,
       penalties.penalties.p, penalties.outputs.p, penalties.rand_states.p, penalties.probs.p,
       batch, logits.vocab_size,
-      reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p), stream),
+      reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p),
+      stream, penalties.presence.p),
       "sample independent rows");
   std::vector<float> scores;
   float* pinned_scores = nullptr;
@@ -291,6 +296,11 @@ void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
                       src.penalties.p + size_t(src_row) * src.vocab_size,
                       src.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, nullptr),
       "move row penalties");
+  rwkv7_fast_v4::check_cuda(
+      cudaMemcpyAsync(dst.presence.p + size_t(dst_row) * dst.vocab_size,
+                      src.presence.p + size_t(src_row) * src.vocab_size,
+                      src.vocab_size * sizeof(std::uint8_t), cudaMemcpyDeviceToDevice, nullptr),
+      "move row presence");
   const auto bytes = rwkv_sampling::rand_state_bytes(1);
   rwkv7_fast_v4::check_cuda(
       cudaMemcpyAsync(dst.rand_states.p + dst_row * bytes,
@@ -303,8 +313,10 @@ void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
 int sampler_row_capacity(const SamplerPenaltyState& state) {
   const std::size_t bytes = rwkv_sampling::rand_state_bytes(1);
   if (state.vocab_size <= 0 || bytes == 0) return 0;
-  return static_cast<int>(std::min(state.penalties.n / static_cast<std::size_t>(state.vocab_size),
-                                   state.rand_states.n / bytes));
+  const std::size_t vocab = static_cast<std::size_t>(state.vocab_size);
+  return static_cast<int>(std::min({state.penalties.n / vocab,
+                                    state.presence.n / vocab,
+                                    state.rand_states.n / bytes}));
 }
 
 void append_sampler_row_copies(const SamplerPenaltyState& src, int src_row,
@@ -317,6 +329,8 @@ void append_sampler_row_copies(const SamplerPenaltyState& src, int src_row,
   const std::size_t bytes = rwkv_sampling::rand_state_bytes(1);
   out.push_back({src.penalties.p + src_row * vocab, dst.penalties.p + dst_row * vocab,
                  vocab * sizeof(float)});
+  out.push_back({src.presence.p + src_row * vocab, dst.presence.p + dst_row * vocab,
+                 vocab * sizeof(std::uint8_t)});
   out.push_back({src.rand_states.p + src_row * bytes, dst.rand_states.p + dst_row * bytes, bytes});
 }
 
@@ -325,6 +339,7 @@ void append_sampler_row_reset(SamplerPenaltyState& dst, int dst_row, std::vector
     throw std::invalid_argument("invalid sampler row reset");
   const std::size_t vocab = static_cast<std::size_t>(dst.vocab_size);
   out.push_back({nullptr, dst.penalties.p + dst_row * vocab, vocab * sizeof(float)});
+  out.push_back({nullptr, dst.presence.p + dst_row * vocab, vocab * sizeof(std::uint8_t)});
 }
 
 int sample_repetition_temperature_topk_topp(

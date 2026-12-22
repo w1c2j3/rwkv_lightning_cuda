@@ -55,8 +55,9 @@ InferenceEngine::GenerationStats InferenceEngine::Scheduler::generate(
   if (state.batch_size != logits.rows || logits.rows <= 0)
     throw std::invalid_argument("continuous decode state/logits shape mismatch");
   // Validate before admitting the request so one bad request cannot fail its peers.
-  if (!(options.temperature >= 0.001 && options.temperature <= 1000))
-    throw std::invalid_argument("temperature must be in [0.001, 1000]");
+  if (!(options.temperature == 0.0 ||
+        (options.temperature >= 0.001 && options.temperature <= 1000.0)))
+    throw std::invalid_argument("temperature must be 0 or in [0.001, 1000]");
   auto req = std::make_shared<Request>();
   req->state = &state;
   req->logits = &logits;
